@@ -7,20 +7,18 @@ import v.vmod
 
 const joint_root = os.join_path(os.temp_dir(), 'vpm_joint_${rand.ulid()}')
 const joint_original_dir = os.getwd()
-const joint_vexe = @VEXE
-const joint_tool = os.join_path(joint_root, if os.user_os() == 'windows' {
-	'vpm.exe'
-} else {
-	'vpm'
-})
+const joint_tool = os.executable()
 
 fn testsuite_begin() {
+	// Run the CLI in the child before changing its fixture environment.
+	if os.args.len > 1 && parse_vpm_command(os.args[1..]) != '' {
+		main()
+		exit(0)
+	}
 	os.mkdir_all(joint_root)!
 	test_utils.set_test_env(os.join_path(joint_root, 'build'))
-	os.setenv('VEXE', joint_vexe, true)
+	os.setenv('VEXE', @VEXE, true)
 	os.unsetenv('CI')
-	cmd_ok_args(@LOCATION, [joint_vexe, '-cc', @CCOMPILER, '-gc', 'none', '-o', joint_tool,
-		os.dir(@FILE)])
 }
 
 fn testsuite_end() {
@@ -36,7 +34,8 @@ fn joint_git(path string, args []string) string {
 fn joint_repo(case string, name string) !string {
 	path := os.join_path(joint_root, case, name + '_repo')
 	os.mkdir_all(path)!
-	joint_git(path, ['init', '-b', 'main'])
+	joint_git(path, ['init', '-q'])
+	os.write_file(os.join_path(path, '.git', 'HEAD'), 'ref: refs/heads/main\n')!
 	return path.replace(os.path_separator, '/')
 }
 
@@ -46,7 +45,7 @@ fn joint_tag(repo string, name string, tag string, deps []string) !string {
 	joint_git(repo, ['add', 'v.mod'])
 	joint_git(repo, ['commit', '-m', tag])
 	joint_git(repo, ['tag', tag])
-	return joint_git(repo, ['rev-parse', 'HEAD'])
+	return head_revision(repo)
 }
 
 fn joint_project(case string, deps []string) !string {
@@ -60,7 +59,7 @@ fn joint_project(case string, deps []string) !string {
 }
 
 fn joint_head(case string, name string) string {
-	return joint_git(os.join_path(joint_root, case, 'store', name), ['rev-parse', 'HEAD'])
+	return head_revision(os.join_path(joint_root, case, 'store', name))
 }
 
 fn joint_cli(args []string) string {

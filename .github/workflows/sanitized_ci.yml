@@ -13,124 +13,84 @@ name: Sanitized CI
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - master
-    paths:
-      - '!**'
-      - '!**.md'
-      - '!**.yml'
-      - 'vlib/builtin/**.v'
-      - 'vlib/strconv/**.v'
-      - 'vlib/strings/**.v'
-      - 'vlib/math/**.v'
-      - 'vlib/math/big/**.v'
-      - 'vlib/arrays/**.v'
-      - 'vlib/crypto/ecdsa/**.v'
-      - 'vlib/datatypes/**.v'
-      - 'vlib/os/**.v'
-      - 'vlib/sync/**.v'
-      - 'vlib/v/**.v'
-      - 'vlib/v/ast/**.v'
-      - 'vlib/v/scanner/**.v'
-      - 'vlib/v/parser/**.v'
-      - 'vlib/v/checker/**.v'
-      - 'vlib/v/gen/c/**.v'
-      - 'vlib/v/builder/**.v'
-      - 'vlib/v/cflag/**.v'
-      - 'vlib/v/live/**.v'
-      - 'vlib/v/util/**.v'
-      - 'vlib/v/markused/**.v'
-      - 'vlib/json2/**.v'
-      - '**/sanitized_ci.yml'
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        default: all
 
 concurrency:
-  group: sanitized-${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
+  group: sanitized-sanitized_ci-${{ inputs.platform || 'all' }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
-  SANITIZER_BASE_PACKAGES: >-
-    postgresql libpq-dev libssl-dev sqlite3 libsqlite3-dev valgrind
-  SANITIZER_GRAPHICS_PACKAGES: >-
-    libfreetype6-dev libxi-dev libxcursor-dev libgl-dev libxrandr-dev
-    libasound2-dev libegl-dev
+  SANITIZER_BASE_PACKAGES: libssl-dev libsqlite3-dev
+  SANITIZER_GRAPHICS_PACKAGES: libxi-dev libxcursor-dev libgl-dev libxrandr-dev libegl-dev
+  SANITIZER_FREETYPE_ALSA_PACKAGES: libfreetype6-dev libasound2-dev
   SANITIZER_CLANG_PACKAGES: clang
+  # Clang recommends its runtime indirectly. Keep it when APT skips recommendations.
+  MSAN_CLANG_PACKAGES: clang libclang-rt-18-dev
+  SANITIZER_RUNTIME_PACKAGES: postgresql valgrind
 
 permissions:
   contents: read
 
 jobs:
   sanitize-linux:
-    if: github.ref == 'refs/heads/master'
+    needs: build-sanitizer-compilers
+    if: ${{ github.ref == 'refs/heads/master' && inputs.platform != 'windows' && !cancelled() }}
     runs-on: ubuntu-22.04
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
+        # Distribute the same test corpus across runners.
+        name: [address-gcc]
+        shard: [0, 1, 2, 3]
         include:
-          - name: undefined-clang
-            cc: clang
-            sanitizer: undefined
-            gc: default
-            timeout: 120
-            vflags: -cc clang -cflags -fno-omit-frame-pointer
-            ubsan_options: print_stacktrace=1:halt_on_error=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_undefined.suppressions
-          - name: undefined-gcc
+          - name: address-gcc
             cc: gcc
-            sanitizer: undefined
+            sanitizer: address
             gc: default
-            timeout: 150
+            timeout: 240
+            shard_count: 4
             vflags: -cc gcc -cflags -fno-omit-frame-pointer
-            ubsan_options: print_stacktrace=1:halt_on_error=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_undefined.suppressions
+            ubsan_options: ''
+            asan_options: detect_leaks=1
+            lsan_options: max_leaks=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_leak.suppressions
           - name: address-clang
             cc: clang
             sanitizer: address
             gc: default
             timeout: 300
             vflags: -cc clang -cflags -fno-omit-frame-pointer
+            ubsan_options: ''
             asan_options: detect_leaks=1
             lsan_options: max_leaks=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_leak.suppressions
-          - name: address-gcc
-            cc: gcc
-            sanitizer: address
-            gc: default
-            timeout: 300
-            vflags: -cc gcc -cflags -fno-omit-frame-pointer
-            asan_options: detect_leaks=1
-            lsan_options: max_leaks=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_leak.suppressions
-          - name: memory-clang
-            cc: clang
-            sanitizer: memory
-            gc: none
-            timeout: 300
-            # Some tests explicitly select Boehm. Build its source with MSan too;
-            # the prebuilt archive cannot update the sanitizer's shadow memory.
-            # AES-NI intrinsics let MSan track mbedTLS output writes on this x86_64 runner.
-            vflags: >-
-              -cc clang -gc none -d use_bundled_libgc -cflags -fno-omit-frame-pointer
-              -cflags -maes -cflags -mpclmul
-          - name: memory-clang-compiler
-            cc: clang
-            sanitizer: memory
-            gc: none
-            timeout: 300
-            vflags: -cc clang -gc none -cflags -fno-omit-frame-pointer
           - name: address-clang-without-gc
             cc: clang
             sanitizer: address
             gc: none
             timeout: 300
             vflags: -cc clang -gc none -cflags -fno-omit-frame-pointer
+            ubsan_options: ''
+            asan_options: ''
             lsan_options: detect_leaks=0
-    name: sanitize-${{ matrix.name }}
-    env:
+    name: &sanitizer_job_name sanitize-${{ matrix.name }}${{ matrix.shard_count && format(' (shard {0})', matrix.shard) || '' }}
+    env: &sanitizer_env
       # Stop a failing test session at its first failure instead of
       # running the whole suite to completion; the remaining files
       # add no signal.
       VTEST_FAIL_FAST: '1'
       SANITIZER_GITHUB_JOB: sanitize-${{ matrix.name }}
       VFLAGS: ${{ matrix.vflags }}
-      VJOBS: 1
+      # Use three test workers on the four-CPU runners, in shards and in the
+      # suites that run whole: one worker kept them at 3-4 hours. A worker needs
+      # up to 4.5 GB of their 16 GB, when it builds the whole compiler with
+      # instrumentation, so four could run out of memory.
+      VJOBS: '3'
+      VTEST_SELF_SHARD_INDEX: ${{ matrix.shard || 0 }}
+      VTEST_SELF_SHARD_COUNT: ${{ matrix.shard_count || 1 }}
       UBSAN_OPTIONS: ${{ matrix.ubsan_options }}
       ASAN_OPTIONS: ${{ matrix.asan_options }}
       LSAN_OPTIONS: ${{ matrix.lsan_options }}
@@ -138,49 +98,190 @@ jobs:
       VTEST_SHOW_LONGEST_BY_RUNTIME: 3
       VTEST_SHOW_LONGEST_BY_COMPTIME: 3
       VTEST_SHOW_LONGEST_BY_TOTALTIME: 3
-    steps:
+    steps: &sanitizer_steps
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/cache-apt-packages-action
+        id: sanitizer_apt_cache
+        # The shared cache key does not include the Ubuntu version. MSan uses
+        # the explicit install below to avoid restoring 22.04 packages on 24.04.
+        if: ${{ matrix.sanitizer != 'memory' }}
         with:
           profile: sanitizers
-      - uses: ./.github/actions/setup-v
+      - name: Download the shared TCC for MemorySanitizer
+        if: matrix.sanitizer == 'memory' && github.workflow == 'CI master portability'
+        id: sanitizer_tcc
+        continue-on-error: true
+        uses: actions/download-artifact@v8
         with:
-          symlink: true
+          name: vprod-tcc-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/vprod-tcc
+      - uses: ./.github/actions/setup-v
+        env:
+          # The shared compiler and bundled TCC suffice for the MSan library tests.
+          V_CI_PREBUILT_BOOTSTRAP_SOURCES: ${{ matrix.sanitizer == 'memory' && '0' || '1' }}
+          V_CI_PREBUILT_TCC: ${{ steps.sanitizer_tcc.outcome == 'success' && format('{0}/vprod-tcc', runner.temp) || '' }}
+          # The library tests compile their programs with -fsanitize=memory.
+          V_CI_PREBUILT_CACHE_WARMUP: ${{ matrix.sanitizer == 'memory' && '0' || '1' }}
+          # MemorySanitizer uses Clang and reports its version below.
+          V_CI_REPORT_TCC: ${{ matrix.sanitizer == 'memory' && '0' || '1' }}
+        with:
+          symlink: ${{ matrix.sanitizer != 'memory' }}
       - name: V doctor
-        if: ${{ matrix.name != 'memory-clang-compiler' }}
+        if: ${{ matrix.sanitizer != 'memory' }}
         run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" ./v doctor
-      - name: Ensure code is well formatted
-        if: ${{ matrix.name != 'memory-clang-compiler' }}
-        run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" ./v -silent test-cleancode
+      - name: Add V to PATH and report MemorySanitizer toolchain versions
+        if: ${{ matrix.sanitizer == 'memory' }}
+        run: |
+          echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+          ./v version
+          clang --version
       - name: Install dependencies
+        if: ${{ matrix.sanitizer != 'memory' }}
+        env:
+          SANITIZER_APT_LISTS_READY: ${{ steps.sanitizer_apt_cache.outcome == 'success' }}
         run: |
           export GITHUB_JOB="$SANITIZER_GITHUB_JOB"
-          .github/workflows/disable_azure_mirror.sh
-          ./v retry -- sudo apt update
-          ./v retry -- sudo apt install --quiet -y $SANITIZER_BASE_PACKAGES
-          ./v retry -- sudo apt install --quiet -y $SANITIZER_GRAPHICS_PACKAGES
-          ./v retry -- sudo apt install $SANITIZER_CLANG_PACKAGES
-      - name: Recompile V with -cstrict
-        run: |
-          export GITHUB_JOB="$SANITIZER_GITHUB_JOB"
-          if [ "${{ matrix.sanitizer }}" = "memory" ]; then
-            ./v -cc clang -cg -cstrict -o v cmd/v
-          else
-            ./v -cg -cstrict -o v cmd/v
+          if [ "${SANITIZER_APT_LISTS_READY:-}" != true ]; then
+            bash .github/workflows/disable_azure_mirror.sh
+            bash .github/workflows/refresh_apt_package_lists.sh
           fi
+          ./v retry -- sudo apt install --quiet -y \
+            $SANITIZER_BASE_PACKAGES libpq-dev sqlite3 $SANITIZER_GRAPHICS_PACKAGES \
+            $SANITIZER_FREETYPE_ALSA_PACKAGES \
+            $SANITIZER_CLANG_PACKAGES $SANITIZER_RUNTIME_PACKAGES
+      - name: Install MemorySanitizer dependencies
+        if: ${{ matrix.sanitizer == 'memory' }}
+        uses: ./.github/actions/cache-msan-apt
+        with:
+          plan-valgrind: 'true'
+          packages: >-
+            ${{ env.SANITIZER_BASE_PACKAGES }} libpq-dev sqlite3 ${{ env.SANITIZER_GRAPHICS_PACKAGES }}
+            ${{ env.SANITIZER_FREETYPE_ALSA_PACKAGES }}
+            ${{ env.MSAN_CLANG_PACKAGES }} postgresql bison flex
+      - name: Identify the MemorySanitizer library toolchain
+        if: ${{ matrix.name == 'memory-clang' }}
+        id: msan_toolchain
+        shell: bash
+        run: |
+          # The pkg-config files contain absolute install paths.
+          runner=$(
+            printf '%s\n' "$RUNNER_TEMP" "${ImageOS:-}" "${ImageVersion:-}"
+            clang --version
+          )
+          packages=$(dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort)
+          recipes=$(sha256sum .github/workflows/build_msan_libraries.mk .github/workflows/prepare_msan_libraries.sh)
+          fingerprint_toolchain() {
+            printf '%s\n' "$runner" "$1" "$recipes" | sha256sum | cut -d ' ' -f 1
+          }
+          # Valgrind and detached glibc debug symbols are used by one test shard.
+          # The library recipes use neither. Keep libc6 itself in both keys.
+          library_packages=$(awk '!/^(valgrind|libc6-dbg)(:[^=]+)?=/' <<< "$packages")
+          fingerprint=$(fingerprint_toolchain "$packages")
+          library_fingerprint=$(fingerprint_toolchain "$library_packages")
+          source_pins=$(sed -n 's/^checksum=//p' .github/workflows/build_msan_{libpq,sqlite,freetype}.sh | sha256sum)
+          {
+            echo "fingerprint=$fingerprint"
+            echo "library-fingerprint=$library_fingerprint"
+            echo "source-pins=${source_pins%% *}"
+            echo "sqlite-source-pin=$(sed -n 's/^checksum=//p' .github/workflows/build_msan_sqlite.sh)"
+            echo "freetype-source-pin=$(sed -n 's/^checksum=//p' .github/workflows/build_msan_freetype.sh)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore instrumented MemorySanitizer libraries
+        if: ${{ matrix.name == 'memory-clang' }}
+        id: msan_libraries
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        env: &msan_cache_download_env
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
+        with:
+          path: &msan_library_paths |
+            ${{ runner.temp }}/v-msan-libpq
+            ${{ runner.temp }}/v-msan-sqlite
+            ${{ runner.temp }}/v-msan-freetype
+          key: &msan_library_key msan-libs-v2-${{ runner.arch }}-${{ steps.msan_toolchain.outputs.library-fingerprint }}-${{ hashFiles('.github/workflows/build_msan_*.sh') }}
+          restore-keys: msan-libs-v2-${{ runner.arch }}-${{ steps.msan_toolchain.outputs.library-fingerprint }}-
+      - name: Check cached instrumented MemorySanitizer libraries
+        if: ${{ matrix.name == 'memory-clang' }}
+        id: msan_library_plan
+        shell: bash
+        run: bash .github/workflows/prepare_msan_libraries.sh --plan
+      - name: Cache MemorySanitizer library source archives
+        # Keep reusing the grouped cache when libpq's large archive is needed.
+        if: ${{ steps.msan_library_plan.outputs.libpq == 'true' }}
+        id: msan_sources
+        continue-on-error: true
+        uses: actions/cache@v6
+        env: *msan_cache_download_env
+        with:
+          path: ${{ runner.temp }}/msan-source-archives
+          key: msan-source-archives-v1-${{ steps.msan_toolchain.outputs.source-pins }}
+          restore-keys: msan-source-archives-v1-
+      - name: Cache MemorySanitizer SQLite source archive
+        if: ${{ steps.msan_library_plan.outputs.libpq != 'true' && steps.msan_library_plan.outputs.sqlite == 'true' }}
+        id: msan_sqlite_sources
+        continue-on-error: true
+        uses: actions/cache@v6
+        env: *msan_cache_download_env
+        with:
+          path: ${{ runner.temp }}/msan-source-archives/sqlite
+          key: msan-sqlite-source-archive-v1-${{ steps.msan_toolchain.outputs.sqlite-source-pin }}
+      - name: Cache MemorySanitizer FreeType source archive
+        if: ${{ steps.msan_library_plan.outputs.libpq != 'true' && steps.msan_library_plan.outputs.freetype == 'true' }}
+        id: msan_freetype_sources
+        continue-on-error: true
+        uses: actions/cache@v6
+        env: *msan_cache_download_env
+        with:
+          path: ${{ runner.temp }}/msan-source-archives/freetype
+          key: msan-freetype-source-archive-v1-${{ steps.msan_toolchain.outputs.freetype-source-pin }}
+      - name: Prepare instrumented MemorySanitizer libraries
+        if: ${{ steps.msan_library_plan.outputs.libpq == 'true' || steps.msan_library_plan.outputs.sqlite == 'true' || steps.msan_library_plan.outputs.freetype == 'true' }}
+        shell: bash
+        env:
+          CC: clang
+          MSAN_SOURCE_CACHE: ${{ (steps.msan_sources.conclusion == 'success' || steps.msan_sqlite_sources.conclusion == 'success' || steps.msan_freetype_sources.conclusion == 'success') && format('{0}/msan-source-archives', runner.temp) || '' }}
+        run: bash .github/workflows/prepare_msan_libraries.sh
+      - name: Select instrumented MemorySanitizer libraries
+        if: ${{ matrix.name == 'memory-clang' }}
+        shell: bash
+        run: |
+          libpq="$RUNNER_TEMP/v-msan-libpq/lib"
+          sqlite="$RUNNER_TEMP/v-msan-sqlite/lib"
+          freetype="$RUNNER_TEMP/v-msan-freetype/lib"
+          # SQLite and FreeType use pkg-config rpaths. In particular, the system
+          # sqlite3 CLI must keep loading the distribution library.
+          {
+            echo "PKG_CONFIG_PATH=$freetype/pkgconfig:$sqlite/pkgconfig:$libpq/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            echo "LD_LIBRARY_PATH=$libpq${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+      - name: Save instrumented MemorySanitizer libraries
+        if: ${{ matrix.name == 'memory-clang' && steps.msan_libraries.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: *msan_library_paths
+          key: *msan_library_key
+      # The tests run the compiler of the first job of the run, and the instrumented compilers
+      # of build-sanitizer-compilers. The jobs do not build V.
+      - name: Download V compiled with -fsanitize=undefined
+        if: ${{ matrix.sanitizer == 'undefined' }}
+        uses: actions/download-artifact@v8
+        with: &instrumented_compiler
+          name: v-${{ matrix.name }}-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/instrumented-compiler
       - name: Self tests (-fsanitize=undefined)
         if: ${{ matrix.sanitizer == 'undefined' }}
         run: |
           export GITHUB_JOB="$SANITIZER_GITHUB_JOB"
-          ./v -cflags -fsanitize=undefined -o v2 cmd/v
+          bash .github/workflows/install_shared_v.sh "$RUNNER_TEMP/instrumented-compiler" v2
           ./v2 -cflags -fsanitize=undefined -silent test-self vlib
       - name: Build examples (V compiled with -fsanitize=undefined)
-        if: ${{ matrix.sanitizer == 'undefined' }}
+        if: ${{ matrix.sanitizer == 'undefined' && matrix.shard == 0 }}
         run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" ./v2 -silent build-examples
       - name: Self tests (-fsanitize=address)
-        if: ${{ matrix.sanitizer == 'address' && matrix.name != 'memory-clang-compiler' && matrix.name != 'memory-clang' }}
+        if: ${{ matrix.sanitizer == 'address' }}
         run: |
           export GITHUB_JOB="$SANITIZER_GITHUB_JOB"
           if [ "${{ matrix.cc }}" = "clang" ] && [ "${{ matrix.name }}" = "address-clang" ]; then
@@ -190,43 +291,226 @@ jobs:
           else
             ./v -cflags -fsanitize=address -silent test-self vlib
           fi
+      - name: Download V compiled with -fsanitize=address
+        if: ${{ matrix.name == 'address-clang' || matrix.name == 'address-gcc' }}
+        uses: actions/download-artifact@v8
+        with: *instrumented_compiler
       - name: Test vlib/v/tests/ (V compiled with -fsanitize=address)
-        if: ${{ matrix.sanitizer == 'address' && (matrix.name == 'address-clang' || matrix.name == 'address-gcc') }}
+        if: ${{ matrix.name == 'address-clang' || matrix.name == 'address-gcc' }}
         run: |
           export GITHUB_JOB="$SANITIZER_GITHUB_JOB"
-          if [ "${{ matrix.name }}" = "address-clang" ]; then
-            ./v -cflags -fsanitize=address -o v cmd/v
-            ./v -cc tcc -silent test-self -asan-compiler vlib/v/tests/
-          else
-            ./v -cflags -fsanitize=address,pointer-compare,pointer-subtract -o v cmd/v
-            ./v -cc tcc -silent test-self -asan-compiler vlib/v/tests/
-          fi
+          bash .github/workflows/install_shared_v.sh "$RUNNER_TEMP/instrumented-compiler" v
+          ./v -cc tcc -silent test-self -asan-compiler vlib/v/tests/
       - name: Build examples (V compiled with -fsanitize=address)
-        if: ${{ matrix.name == 'address-clang' || matrix.name == 'address-gcc' }}
+        if: ${{ matrix.name == 'address-clang' || (matrix.name == 'address-gcc' && matrix.shard == 0) }}
         run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" ./v -silent build-examples
+      - name: Restore native C objects for MemorySanitizer tests
+        if: ${{ matrix.name == 'memory-clang' }}
+        id: msan_native_objects
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        env: *msan_cache_download_env
+        with:
+          # V checks current inputs before reusing these objects. Keep dependency manifests local.
+          path: &msan_native_object_path ${{ runner.temp }}/msan-test-cache/v3_thirdparty_objs/*_o_*.o
+          key: &msan_native_object_key msan-native-objects-v1-${{ runner.arch }}-${{ steps.msan_toolchain.outputs.fingerprint }}-shard-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: msan-native-objects-v1-${{ runner.arch }}-${{ steps.msan_toolchain.outputs.fingerprint }}-shard-${{ matrix.shard }}-
       - name: Self tests (-fsanitize=memory)
         if: ${{ matrix.name == 'memory-clang' }}
-        run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" ./v -cflags -fsanitize=memory -silent test-self -msan-compiler vlib
-      - name: Test vlib/v/tests/ (V compiled with -fsanitize=memory)
-        if: ${{ matrix.name == 'memory-clang-compiler' }}
-        run: |
-          GITHUB_JOB=sanitize-memory-clang ./v -cflags -fsanitize=memory -o v cmd/v
-          GITHUB_JOB=sanitize-memory-clang ./v -cc tcc -silent test-self -msan-compiler vlib/v/tests/
-      - name: Build examples (V compiled with -fsanitize=memory)
-        if: ${{ matrix.name == 'memory-clang-compiler' }}
-        run: GITHUB_JOB=sanitize-memory-clang ./v -silent build-examples
+        id: msan_library_tests
+        shell: bash
+        env:
+          V3CACHE: ${{ runner.temp }}/msan-test-cache
+        run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" bash .github/workflows/run_with_native_object_cache.sh ./v -cflags -fsanitize=memory -ldflags -fuse-ld=lld-18 -silent test-self -msan-compiler vlib
+      - name: Save new native C objects from MemorySanitizer tests
+        if: ${{ matrix.name == 'memory-clang' && steps.msan_native_objects.outputs.cache-hit != 'true' && steps.msan_library_tests.outputs.native-objects-changed == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: *msan_native_object_path
+          key: *msan_native_object_key
 
-  sanitize-address-msvc:
-    if: github.ref == 'refs/heads/master'
-    runs-on: windows-2025
-    timeout-minutes: 30
+  # A build of an instrumented compiler takes 7 to 10 minutes, as long as some shards need for
+  # their tests. One job for each suite builds it for all of its jobs, which never build V.
+  build-sanitizer-compilers:
+    if: github.ref == 'refs/heads/master' && inputs.platform != 'windows'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: undefined-clang
+            cc: clang
+            sanitizer: undefined
+          - name: undefined-gcc
+            cc: gcc
+            sanitizer: undefined
+          - name: address-gcc
+            cc: gcc
+            sanitizer: address,pointer-compare,pointer-subtract
+          - name: address-clang
+            cc: clang
+            sanitizer: address
     env:
-      # Stop a failing test session at its first failure instead of
-      # running the whole suite to completion; the remaining files
-      # add no signal.
+      VFLAGS: -cc ${{ matrix.cc }} -cflags -fno-omit-frame-pointer
+      VJOBS: '2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-v
+        with:
+          symlink: false
+      - name: Build V with -fsanitize=${{ matrix.sanitizer }}
+        run: GITHUB_JOB=sanitize-${{ matrix.name }} ./v -prod -cflags -fsanitize=${{ matrix.sanitizer }} -o v2 cmd/v
+      - name: Stage the instrumented compiler
+        run: |
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/instrumented-compiler"
+          cp v2 "$RUNNER_TEMP/instrumented-compiler/v"
+          cd "$RUNNER_TEMP/instrumented-compiler"
+          sha256sum v > v.sha256
+      - name: Share the instrumented compiler
+        uses: actions/upload-artifact@v7
+        with:
+          name: v-${{ matrix.name }}-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/instrumented-compiler/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # The suites whose tests run with the instrumented compiler from the start.
+  sanitize-undefined-linux:
+    needs: build-sanitizer-compilers
+    if: ${{ github.ref == 'refs/heads/master' && inputs.platform != 'windows' && !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Distribute the same test corpus across runners.
+        name: [undefined-clang, undefined-gcc]
+        shard: [0, 1, 2, 3]
+        include:
+          - name: undefined-clang
+            cc: clang
+            sanitizer: undefined
+            gc: default
+            timeout: 150
+            shard_count: 4
+            vflags: -cc clang -cflags -fno-omit-frame-pointer
+            ubsan_options: print_stacktrace=1:halt_on_error=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_undefined.suppressions
+            asan_options: ''
+            lsan_options: ''
+          - name: undefined-gcc
+            cc: gcc
+            sanitizer: undefined
+            gc: default
+            # One shard finished self tests just before the old cutoff, leaving
+            # too little time to build examples. The other shards were still testing.
+            timeout: 210
+            shard_count: 4
+            vflags: -cc gcc -cflags -fno-omit-frame-pointer
+            ubsan_options: print_stacktrace=1:halt_on_error=1:print_suppressions=0:suppressions=/home/runner/work/v/v/.github/workflows/run_sanitizers_undefined.suppressions
+            asan_options: ''
+            lsan_options: ''
+    name: *sanitizer_job_name
+    env: *sanitizer_env
+    steps: *sanitizer_steps
+
+  # These shards use the first job's compiler to instrument the tests themselves,
+  # so they can start while the instrumented compilers are still building.
+  sanitize-memory-linux:
+    if: github.ref == 'refs/heads/master' && inputs.platform != 'windows'
+    # Clang 18 provides the stat64/lstat64 MSan interceptors SQLite needs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [memory-clang]
+        shard: [0, 1, 2, 3]
+        include:
+          - name: memory-clang
+            cc: clang
+            sanitizer: memory
+            gc: none
+            timeout: 300
+            shard_count: 4
+            # Some tests explicitly select Boehm. Build its source with MSan too;
+            # the prebuilt archive cannot update the sanitizer's shadow memory.
+            # AES-NI intrinsics let MSan track mbedTLS output writes on this x86_64 runner.
+            vflags: >-
+              -cc clang -gc none -d use_bundled_libgc -cflags -fno-omit-frame-pointer
+              -cflags -maes -cflags -mpclmul
+            ubsan_options: ''
+            asan_options: ''
+            lsan_options: ''
+    name: *sanitizer_job_name
+    env: *sanitizer_env
+    steps: *sanitizer_steps
+
+  build-memory-compiler:
+    if: github.ref == 'refs/heads/master' && inputs.platform != 'windows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VFLAGS: &msan_compiler_vflags -cc clang -gc none -cflags -fno-omit-frame-pointer
+      VJOBS: '2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-v
+        env:
+          V_CI_PREBUILT_COMPILER_ONLY: '1'
+        with:
+          # A standalone run only uses the bootstrap compiler for the next build.
+          bootstrap-fallback: ${{ github.workflow == 'Sanitized CI' && github.event_name == 'workflow_dispatch' }}
+          make-args: '-j4 BOOTSTRAP_CACHE_WARMUP=0'
+          symlink: false
+      - name: Build V with MemorySanitizer
+        env:
+          VJOBS: '4'
+        run: VFLAGS="$VFLAGS -ldflags -fuse-ld=lld-18" bash .github/workflows/prepare_msan_compiler.sh
+      - name: Stage the instrumented compiler and bundled TCC
+        shell: bash
+        run: |
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/v-msan"
+          cp v "$RUNNER_TEMP/v-msan/v"
+          # Keep TCC's executable modes and libraries together.
+          tar --exclude=.git -C thirdparty -cf "$RUNNER_TEMP/v-msan/tcc.tar" tcc
+          cd "$RUNNER_TEMP/v-msan"
+          sha256sum v > v.sha256
+          sha256sum tcc.tar > tcc.tar.sha256
+          zstd -q -3 --rm v tcc.tar
+      - name: Share the instrumented compiler
+        uses: actions/upload-artifact@v7
+        with:
+          name: &msan_compiler_artifact v-msan-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/v-msan/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  test-memory-compiler:
+    if: github.ref == 'refs/heads/master' && inputs.platform != 'windows'
+    needs: build-memory-compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, examples-0, examples-1]
+    name: sanitize-memory-clang-${{ startsWith(matrix.shard, 'examples-') && matrix.shard || format('compiler (shard {0})', matrix.shard) }}
+    env:
+      SANITIZER_GITHUB_JOB: sanitize-memory-clang
+      VFLAGS: *msan_compiler_vflags
+      VJOBS: '3'
       VTEST_FAIL_FAST: '1'
-      VFLAGS: -cc msvc
-      VJOBS: 1
       VNATIVE_SKIP_LIBC_VV: 1
       VTEST_SHOW_LONGEST_BY_RUNTIME: 3
       VTEST_SHOW_LONGEST_BY_COMPTIME: 3
@@ -235,15 +519,118 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build
+      - uses: actions/download-artifact@v8
+        with:
+          name: *msan_compiler_artifact
+          path: ${{ runner.temp }}/v-msan
+      - name: Install V with MemorySanitizer and bundled TCC
+        shell: bash
         run: |
-          echo %VFLAGS%
-          echo $VFLAGS
-          .\makev.bat -msvc
-          .\v.exe self
-      - name: V doctor
-        run: .\v.exe doctor
-      - name: Ensure code is well formatted
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          artifact="$RUNNER_TEMP/v-msan"
+          (
+            cd "$artifact"
+            zstd -q -d --rm v.zst tcc.tar.zst
+            sha256sum --check tcc.tar.sha256
+          )
+          bash .github/workflows/install_shared_v.sh "$artifact" v
+          tar -xf "$artifact/tcc.tar" -C thirdparty
+          echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+          for matcher in .github/problem-matchers/*.json; do
+            echo "::add-matcher::$GITHUB_WORKSPACE/$matcher"
+          done
+      - name: Install dependencies
+        # Compiler tests need OpenGL, X11 and the SQLite CLI. Examples also use FreeType and ALSA.
+        uses: ./.github/actions/cache-msan-apt
+        with:
+          warm-test-tool: ${{ startsWith(matrix.shard, 'examples-') && 'build-examples' || 'test-self' }}
+          packages: >-
+            ${{ env.SANITIZER_BASE_PACKAGES }} ${{ env.SANITIZER_GRAPHICS_PACKAGES }}
+            ${{ env.MSAN_CLANG_PACKAGES }}
+            ${{ startsWith(matrix.shard, 'examples-') && format('libpq-dev {0}', env.SANITIZER_FREETYPE_ALSA_PACKAGES) || 'sqlite3' }}
+      - name: Test vlib/v/tests/ (V compiled with -fsanitize=memory)
+        if: ${{ !startsWith(matrix.shard, 'examples-') }}
+        env:
+          VTEST_SELF_SHARD_INDEX: ${{ matrix.shard }}
+          VTEST_SELF_SHARD_COUNT: '4'
+        run: GITHUB_JOB=sanitize-memory-clang ./v -cc tcc -silent test-self -msan-compiler vlib/v/tests/
+      - name: Identify the MemorySanitizer example toolchain
+        if: startsWith(matrix.shard, 'examples-')
+        id: msan_example_toolchain
+        shell: bash
+        run: |
+          fingerprint=$(
+            {
+              printf '%s\n' "$RUNNER_TEMP" "$GITHUB_WORKSPACE" "${ImageOS:-}" "${ImageVersion:-}" "$VFLAGS"
+              clang --version
+              dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort
+            } | sha256sum
+          )
+          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore native C objects for MemorySanitizer examples
+        if: startsWith(matrix.shard, 'examples-')
+        id: msan_example_objects
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        env: *msan_cache_download_env
+        with:
+          path: *msan_native_object_path
+          key: &msan_example_object_key msan-example-objects-v1-${{ runner.arch }}-${{ steps.msan_example_toolchain.outputs.fingerprint }}-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: msan-example-objects-v1-${{ runner.arch }}-${{ steps.msan_example_toolchain.outputs.fingerprint }}-${{ matrix.shard }}-
+      - name: Build examples (V compiled with -fsanitize=memory)
+        if: startsWith(matrix.shard, 'examples-')
+        id: msan_example_builds
+        env:
+          # These compile-only tasks can use all four runner CPUs.
+          VJOBS: '4'
+          V3CACHE: ${{ runner.temp }}/msan-test-cache
+        run: GITHUB_JOB="$SANITIZER_GITHUB_JOB" bash .github/workflows/run_with_native_object_cache.sh python3 .github/workflows/msan_build_examples.py "${{ matrix.shard }}"
+      - name: Save new native C objects from MemorySanitizer examples
+        if: ${{ startsWith(matrix.shard, 'examples-') && steps.msan_example_objects.outputs.cache-hit != 'true' && steps.msan_example_builds.outputs.native-objects-changed == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: *msan_native_object_path
+          key: *msan_example_object_key
+
+  sanitize-address-msvc:
+    if: github.ref == 'refs/heads/master' && inputs.platform != 'linux'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Vet alone consumed the old job's remaining 19 minutes after bootstrap.
+        # Keep both cleancode sessions, with independent workers and deadlines.
+        stage: [vet, fmt]
+    env:
+      # Stop a failing test session at its first failure instead of
+      # running the whole suite to completion; the remaining files
+      # add no signal.
+      VTEST_FAIL_FAST: '1'
+      VFLAGS: -cc msvc
+      VJOBS: 4
+      VTEST_CLEANCODE_STAGE: ${{ matrix.stage }}
+      VTEST_SHOW_START: '1'
+      VNATIVE_SKIP_LIBC_VV: 1
+      VTEST_SHOW_LONGEST_BY_RUNTIME: 3
+      VTEST_SHOW_LONGEST_BY_COMPTIME: 3
+      VTEST_SHOW_LONGEST_BY_TOTALTIME: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare private tool cache
+        run: .\.github\workflows\setup_windows_tool_cache.ps1
+      - name: Prepare optimized V compiler
+        uses: ./.github/actions/setup-v
+        with:
+          symlink: 'false'
+          doctor: 'true'
+      - name: Verify vet tool cache
+        if: matrix.stage == 'vet'
+        run: .\.github\workflows\setup_windows_tool_cache.ps1 -Verify
+      - name: Check code (${{ matrix.stage }})
         run: .\v.exe -silent test-cleancode
         # - name: Install dependencies
         #   run: |
