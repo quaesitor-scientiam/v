@@ -113,6 +113,27 @@ fn test_fastc_generic_call_keeps_the_type_of_a_local_whose_block_is_open() {
 	assert generic_call_scope_types('fn show(z int) {\nif true { y := "y"; ident(y) }\nident(z)\n}\n') == 'string int'
 }
 
+fn test_fastc_generic_call_reads_the_type_of_a_range_loop_variable() {
+	for body, expected in {
+		'if true { z := "w"; ident(z) }\nfor z in 0 .. 2 { ident(z) }\nz := word()\nident(z)': 'string int ?'
+		'for z in 0 .. 2 { ident(z) }\nident(true)':                                           'int bool'
+		'n := 2\nfor z in 0 .. n { ident(z) }':                                                'int'
+		// V takes the type of an end that is no literal.
+		'for z in 0 .. small { ident(z) }\nfor z in 0 .. 2 { ident(z) }':                      'u8 int'
+		// A range the scan does not read leaves the call unresolved.
+		'for z in 0 .. c { ident(z) }\nident(1)':                                              'int ?'
+		'for z in 0 .. xs.len { ident(z) }\nident(1)':                                         'int ?'
+		'for z in 0 .. 2 + small { ident(z) }\nident(1)':                                      'int ?'
+		'for z in u8(0) .. 2 { ident(z) }\nident(1)':                                          'int ?'
+		'for z in 0.5 .. 2 { ident(z) }\nident(1)':                                            'int ?'
+		'for z in 0 .. 2.5 { ident(z) }\nident(1)':                                            'int ?'
+		'for z in [0, 1] { ident(z) }\nident(1)':                                              'int ?'
+		'n := 2\nn := "w"\nfor z in 0 .. n { ident(z) }\nident(1)':                            'int ?'
+	} {
+		assert generic_call_scope_types('fn run(small u8) {\n${body}\n}\n') == expected, body
+	}
+}
+
 const generic_call_scope_readable = '
 fn main() {
 	if true {
@@ -124,6 +145,9 @@ fn main() {
 		println(ident(z))
 	}
 	for z := 0; z < 1; z++ {
+		println(ident(z))
+	}
+	for z in 5 .. 6 {
 		println(ident(z))
 	}
 	z := true
@@ -155,7 +179,7 @@ fn test_fastc_single_file_build_never_runs_a_generic_call_with_a_closed_blocks_t
 	assert build.exit_code == 0, build.output
 	run := cmdexec.run(program, [])
 	assert run.exit_code == 0, run.output
-	assert run.output.trim_space().split_into_lines() == ['3', 'w', '0', 'true', '1x'], run.output
+	assert run.output.trim_space().split_into_lines() == ['3', 'w', '0', '5', 'true', '1x'], run.output
 	for body in ['if true { z := 3; println(ident(z)) }\nz := word()\nprintln(ident(z))',
 		'for z := 0; z < 1; z++ { println(ident(z)) }\nz := word()\nprintln(ident(z))',
 		'if true { c := "in"; println(ident(c)) }\nprintln(ident(c))'] {

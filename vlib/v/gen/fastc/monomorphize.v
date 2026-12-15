@@ -1745,6 +1745,13 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 			loop_local = fastc_loop_header_local(s)
 			loop_depth = brace_depth
 			loop_semicolons = 0
+			range_local, range_type := fastc_range_loop_local(s, var_types, var_ambiguous)
+			if range_type != 0 {
+				fastc_record_var(range_local, range_type, mut var_types, mut var_ambiguous)
+				// Such a header has no `;` and no other `{` than the body's.
+				loop_local = range_local
+				loop_semicolons = 2
+			}
 		} else if tok == .rcbr {
 			brace_depth--
 			// Leaving a block ends its locals: a later local or constant of the same name is
@@ -2219,6 +2226,36 @@ fn fastc_loop_header_local(s &scanner.Scanner) string {
 		}
 	}
 	return ''
+}
+
+// fastc_range_loop_local returns the variable of a `for z in 0 .. 2 {` or `for z in 0 .. n {` header
+// and its type, or a type of 0 for any other header and for an `n` of unknown type. As in V, `z` has
+// the type of `n`. `s` has just scanned the `for`.
+fn fastc_range_loop_local(s &scanner.Scanner, var_types map[string]u32, var_ambiguous map[string]bool) (string, u32) {
+	mut look := *s
+	if look.scan() != .name {
+		return '', u32(0)
+	}
+	name := look.lit
+	if look.scan() != .key_in {
+		return '', u32(0)
+	}
+	start := look.scan()
+	if fastc_infer_literal_type(start, look.lit) != flat.source_type_int || look.scan() != .dotdot {
+		return '', u32(0)
+	}
+	end := look.scan()
+	end_lit := look.lit
+	if look.scan() != .lcbr {
+		return '', u32(0)
+	}
+	if fastc_infer_literal_type(end, end_lit) == flat.source_type_int {
+		return name, flat.source_type_int
+	}
+	if end_lit !in var_ambiguous {
+		return name, var_types[end_lit]
+	}
+	return '', u32(0)
 }
 
 // FastcGenericCallScan is what fastc_scan_generic_calls records for one file.
