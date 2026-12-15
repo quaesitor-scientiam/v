@@ -983,6 +983,15 @@ struct FastcCallScanScope {
 	depth         int
 }
 
+// FastcLoopHeader is a `for` header being read that declares `local`: the brace depth of its `for` and
+// the `;` seen since. The first `{` after two of them is the body's or that of an expression before it.
+struct FastcLoopHeader {
+	local string
+	depth int
+mut:
+	semicolons int
+}
+
 // FastcBlockLocal is a local whose type the call scan recorded. It ends with the block whose
 // contents are at brace depth `depth`; one declared in a `for` header ends with the loop's body.
 struct FastcBlockLocal {
@@ -1696,7 +1705,7 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 			type_param_names[tp] = true
 		}
 	}
-	// Lightweight, function-scoped variable-type table so an `f(x)` call can infer
+	// Lightweight, block-scoped variable-type table so an `f(x)` call can infer
 	// its concrete type from the argument variable (a parameter with a single-name
 	// type, or a local declared from a literal). A name recorded with conflicting
 	// types is marked ambiguous and no longer resolves (keeping inference safe).
@@ -1708,11 +1717,8 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 	mut scopes := []FastcCallScanScope{}
 	// The locals recorded in `var_types` whose block is still open, innermost last.
 	mut block_locals := []FastcBlockLocal{}
-	// The local of the `for name := ...; ...; ... {` header being read, the depth of the `for`
-	// and the `;` seen since.
-	mut loop_local := ''
-	mut loop_depth := 0
-	mut loop_semicolons := 0
+	// The `for` headers being read whose local ends with the loop, innermost last.
+	mut loop_headers := []FastcLoopHeader{}
 	mut brace_depth := 0
 	mut pending_var := ''
 	// `name := Foo{...}` is confirmed a struct-literal local only once the `{` after
@@ -1730,27 +1736,32 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 			before_dot_receiver = previous_lit
 		}
 		if tok == .lcbr {
-			if loop_local != '' && loop_semicolons == 2 {
+			if loop_headers.len > 0 && loop_headers.last().semicolons == 2 {
 				block_locals << FastcBlockLocal{
-					name:           loop_local
+					name:           loop_headers.pop().local
 					depth:          brace_depth + 1
 					in_loop_header: true
 				}
-				loop_local = ''
 			}
 			brace_depth++
-		} else if tok == .semicolon && brace_depth == loop_depth {
-			loop_semicolons++
+		} else if tok == .semicolon && loop_headers.len > 0 && loop_headers.last().depth == brace_depth {
+			loop_headers[loop_headers.len - 1].semicolons++
 		} else if tok == .key_for {
-			loop_local = fastc_loop_header_local(s)
-			loop_depth = brace_depth
-			loop_semicolons = 0
+			loop_local := fastc_loop_header_local(s)
+			if loop_local != '' {
+				loop_headers << FastcLoopHeader{
+					local: loop_local
+					depth: brace_depth
+				}
+			}
 			range_local, range_type := fastc_range_loop_local(s, var_types, var_ambiguous)
 			if range_type != 0 {
 				fastc_record_var(range_local, range_type, mut var_types, mut var_ambiguous)
 				// Such a header has no `;` and no other `{` than the body's.
-				loop_local = range_local
-				loop_semicolons = 2
+				loop_headers << FastcLoopHeader{
+					local:      range_local
+					semicolons: 2
+				}
 			}
 		} else if tok == .rcbr {
 			brace_depth--
@@ -2208,7 +2219,8 @@ fn fastc_record_var(name string, typ u32, mut var_types map[string]u32, mut var_
 fn fastc_continues_loop_header(s &scanner.Scanner) bool {
 	mut look := *s
 	tok := look.scan()
-	return tok.is_infix() || tok in [.dot, .lpar, .lcbr, .lsbr, .rpar, .rsbr, .comma]
+	return tok.is_infix()
+		|| tok in [.dot, .lpar, .lcbr, .lsbr, .rpar, .rsbr, .comma, .key_else, .key_as, .key_or]
 }
 
 // fastc_loop_header_local returns the last name a `for` header declares with `:=`, or '' when it

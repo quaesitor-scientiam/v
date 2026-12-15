@@ -32,19 +32,26 @@ fn both[A, B](a A, b B) string {
 // generic_call_scope_types returns the types the call scan gives the generic calls of `body`, in
 // source order, with `?` at the end when it left one unresolved.
 fn generic_call_scope_types(body string) string {
+	return generic_call_types([generic_call_scope_prelude + generic_call_scope_pair + body], 2)
+}
+
+// generic_call_types is generic_call_scope_types for the last of `sources`, which together declare
+// `generics` generic functions.
+fn generic_call_types(sources []string, generics int) string {
 	prefs := pref.new_preferences()
-	source := generic_call_scope_prelude + generic_call_scope_pair + body
 	mut by_name := map[string]FastcGenericFn{}
-	for generic in fastc_scan_generic_fns(source, 'scope.v', prefs, 0) {
-		by_name[generic.name] = generic
-	}
-	assert by_name.len == 2
-	scan := fastc_scan_generic_calls_of_file([
-		FastcSourceFile{
+	mut files := []FastcSourceFile{}
+	for i, source in sources {
+		for generic in fastc_scan_generic_fns(source, 'scope.v', prefs, i) {
+			by_name[generic.name] = generic
+		}
+		files << FastcSourceFile{
 			path:   'scope.v'
 			source: source
-		},
-	], prefs, 0, by_name)
+		}
+	}
+	assert by_name.len == generics
+	scan := fastc_scan_generic_calls_of_file(files, prefs, files.len - 1, by_name)
 	if scan.error_message != '' {
 		return scan.error_message
 	}
@@ -58,34 +65,38 @@ fn generic_call_scope_types(body string) string {
 fn test_fastc_generic_call_does_not_use_the_type_of_a_local_from_a_closed_block() {
 	for body, expected in {
 		// The second `z` has a type the scan reads.
-		'if true { z := 3; ident(z) }\nif true { z := "w"; ident(z) }':                                        'int string'
-		'if true { z := Foo{num: 2}; ident(z) }\nif true { z := "w"; ident(z) }':                              'Foo string'
-		'for z := 0; z < 1; z++ { ident(z) }\nfor z := "a"; z == ""; { ident(z) }':                            'int string'
-		'if true { if true { z := 3; ident(z) }\nz := "w"; ident(z) }':                                        'int string'
+		'if true { z := 3; ident(z) }\nif true { z := "w"; ident(z) }':                                                  'int string'
+		'if true { z := Foo{num: 2}; ident(z) }\nif true { z := "w"; ident(z) }':                                        'Foo string'
+		'for z := 0; z < 1; z++ { ident(z) }\nfor z := "a"; z == ""; { ident(z) }':                                      'int string'
+		'if true { if true { z := 3; ident(z) }\nz := "w"; ident(z) }':                                                  'int string'
 		// The second `z`, or the constant `c`, has one it does not read.
-		'if true { z := 3; ident(z) }\nz := word()\nident(z)':                                                 'int ?'
-		'if true { z := Foo{num: 2}; ident(z) }\nz := word()\nident(z)':                                       'Foo ?'
-		'if true { z := 3; ident(z) }\nfor z in ["q"] { ident(z) }':                                           'int ?'
-		'for z := 0; z < 1; z++ { ident(z) }\nz := word()\nident(z)':                                          'int ?'
-		'if true { c := "in"; ident(c) }\nident(c)':                                                           'string ?'
+		'if true { z := 3; ident(z) }\nz := word()\nident(z)':                                                           'int ?'
+		'if true { z := Foo{num: 2}; ident(z) }\nz := word()\nident(z)':                                                 'Foo ?'
+		'if true { z := 3; ident(z) }\nfor z in ["q"] { ident(z) }':                                                     'int ?'
+		'for z := 0; z < 1; z++ { ident(z) }\nz := word()\nident(z)':                                                    'int ?'
+		'if true { c := "in"; ident(c) }\nident(c)':                                                                     'string ?'
 		// More than one way to end a loop header, and a function literal's blocks.
-		'for z := Foo{num: 0}; z.num < 1; { ident(z)\nbreak }\nz := word()\nident(z)':                         'Foo ?'
-		'for z := 0; z < 1; z = next(z) or { break } { ident(z) }\nz := word()\nident(z)':                     'int ?'
-		'for z := 0; z < 2; z += fn () int { return 1 }() { ident(z) }\nz := word()\nident(z)':                'int ?'
-		'for z := 0; z < 2; z += Foo{num: 1}.num { ident(z) }\nz := word()\nident(z)':                         'int ?'
-		'for z := 0; z < 1; z++ { ident(z) } z := word()\nident(z)':                                           'int ?'
-		'for z := 0; z < 1; z++ { ident(z) }\n*p = 1\nz := word()\nident(z)':                                  'int ?'
-		'for z := 0; z < 1; z++ { ident(z) }\n(word()).len\nz := word()\nident(z)':                            'int ?'
-		'for z := 0; z < 2; z += f(Foo{num: 1}) { ident(z) }\nz := word()\nident(z)':                          'int ?'
-		'for z := 0; z < 2; z += g(Foo{num: 1}, 2) { ident(z) }\nz := word()\nident(z)':                       'int ?'
-		'for z := 0; z < 2; z += [Foo{num: 1}][0].num { ident(z) }\nz := word()\nident(z)':                    'int ?'
-		'for z := 0; z < 2; z += {"a": 1}["a"] { ident(z) }\nz := word()\nident(z)':                           'int ?'
-		'for z := 0; z < 2; z += h() or { 0 } + 1 { ident(z) }\nz := word()\nident(z)':                        'int ?'
-		'for y, z := 0, 1; y < 1; y++ { ident(z) }\nz := word()\nident(z)':                                    'int ?'
-		'for z := 0; z < fn () int { a := 1; return a }(); z++ { ident(z) }\nz := word()\nident(z)':           'int ?'
-		'f := fn () { if true { z := 3; ident(z) }\nz := word()\nident(z) }\nf()\nident(1)':                   'int int ?'
-		'if yes() or { z := 3; ident(z) == 3 } { z := word()\nident(z) }':                                     'int ?'
-		'if yes() or { z := 3; ident(z); for y in xs { }\nw()\nh() or { 0 } == 1 } { z := word()\nident(z) }': 'int ?'
+		'for z := Foo{num: 0}; z.num < 1; { ident(z)\nbreak }\nz := word()\nident(z)':                                   'Foo ?'
+		'for z := 0; z < 1; z = next(z) or { break } { ident(z) }\nz := word()\nident(z)':                               'int ?'
+		'for z := 0; z < 2; z += fn () int { return 1 }() { ident(z) }\nz := word()\nident(z)':                          'int ?'
+		'for z := 0; z < 2; z += Foo{num: 1}.num { ident(z) }\nz := word()\nident(z)':                                   'int ?'
+		'for z := 0; z < 2; z += if z > 5 { 9 } else { 1 } { ident(z) }\nz := word()\nident(z)':                         'int ?'
+		'for z := 0; z < 1; z++ { ident(z) } z := word()\nident(z)':                                                     'int ?'
+		'for z := 0; z < 1; z++ { ident(z) }\n*p = 1\nz := word()\nident(z)':                                            'int ?'
+		'for z := 0; z < 1; z++ { ident(z) }\n(word()).len\nz := word()\nident(z)':                                      'int ?'
+		'for z := 0; z < 2; z += f(Foo{num: 1}) { ident(z) }\nz := word()\nident(z)':                                    'int ?'
+		'for z := 0; z < 2; z += g(Foo{num: 1}, 2) { ident(z) }\nz := word()\nident(z)':                                 'int ?'
+		'for z := 0; z < 2; z += [Foo{num: 1}][0].num { ident(z) }\nz := word()\nident(z)':                              'int ?'
+		'for z := 0; z < 2; z += {"a": 1}["a"] { ident(z) }\nz := word()\nident(z)':                                     'int ?'
+		'for z := 0; z < 2; z += h() or { 0 } + 1 { ident(z) }\nz := word()\nident(z)':                                  'int ?'
+		'for y, z := 0, 1; y < 1; y++ { ident(z) }\nz := word()\nident(z)':                                              'int ?'
+		'for z := 0; z < fn () int { a := 1; return a }(); z++ { ident(z) }\nz := word()\nident(z)':                     'int ?'
+		'for z := 0; z < fn () int { for y := 0; y < 1; y++ { }\nreturn 1 }(); z++ { ident(z) }\nz := word()\nident(z)': 'int ?'
+		'for z := 0; z < 2; z = h() or { for y in 0 .. 2 { }\n1 } { ident(z) }\nz := word()\nident(z)':                  'int ?'
+		'for z := 0; z < 2; z = h() or { for y in xs { }\n1 } { ident(z) }\nz := word()\nident(z)':                      'int ?'
+		'f := fn () { if true { z := 3; ident(z) }\nz := word()\nident(z) }\nf()\nident(1)':                             'int int ?'
+		'if yes() or { z := 3; ident(z) == 3 } { z := word()\nident(z) }':                                               'int ?'
+		'if yes() or { z := 3; ident(z); for y in xs { }\nw()\nh() or { 0 } == 1 } { z := word()\nident(z) }':           'int ?'
 	} {
 		assert generic_call_scope_types('fn main() {\n${body}\n}\n') == expected, body
 	}
@@ -93,28 +104,34 @@ fn test_fastc_generic_call_does_not_use_the_type_of_a_local_from_a_closed_block(
 
 fn test_fastc_generic_call_keeps_the_type_of_a_local_whose_block_is_open() {
 	for body, expected in {
-		'z := 3\nif true { y := "y"; ident(y) }\nident(z)':                                'string int'
-		'z := Foo{num: 2}\nident(z)\nif true { ident(z) }\nident(z)':                      'Foo Foo Foo'
-		'z := 3\ns := "\${z}"\nident(z)':                                                  'int'
-		'z := 3\nm := {"a": 1}\nident(z)':                                                 'int'
-		'for z := 0; z < 1; z++ { if z == 0 { println("in") }\nident(z) }':                'int'
-		'for z := 0; z < Foo{num: 1}.num; z++ { ident(z) }':                               'int'
-		'for z := Foo{num: 0}; z.num < 1; { ident(z)\nbreak }\nident(true)':               'Foo bool'
-		'for z := 0; z < 1; z = next(z) or { break } { ident(z) }\nident(true)':           'int bool'
-		'for y, z := 0, 1; y < 1; y++ { ident(z) }\nident(true)':                          'int bool'
-		'z := 3\nf := fn () string { z := "in"; return ident(z) }\nf()\nident(z)':         'string int'
-		'z := 3\nf := fn () { if true { z := "in"; ident(z) } }\nf()\nident(z)':           'string int'
-		'z := 3\nf := fn () { z := "in"\nif true { }\nident(z) }\nf()\nident(z)':          'string int'
-		'z := 3\nz := "w"\nf := fn () { }\nident(z)\nident(true)':                         'bool ?'
-		'z := "w"\nident(z.len)\nident(true)':                                             'bool ?'
-		'ident(1) }\nfn show(ident Foo) { f := fn () { }\nident("w")':                     'int'
-		'z := 3\nif true { y := "y"; both(z, y) }\nboth(z, z)':                            'int,string int,int'
-		'for x in xs { z := x }\nz := "a"\nif true { }\nident(z)':                         'string'
-		'for z := 0; z < 1; z++ { ident(z) } }\nfn show(z string) { if true { } ident(z)': 'int string'
+		'z := 3\nif true { y := "y"; ident(y) }\nident(z)':                                   'string int'
+		'z := Foo{num: 2}\nident(z)\nif true { ident(z) }\nident(z)':                         'Foo Foo Foo'
+		'z := 3\ns := "\${z}"\nident(z)':                                                     'int'
+		'z := 3\nm := {"a": 1}\nident(z)':                                                    'int'
+		'for z := 0; z < 1; z++ { if z == 0 { println("in") }\nident(z) }':                   'int'
+		'for z := 0; z < Foo{num: 1}.num; z++ { ident(z) }':                                  'int'
+		'for z := Foo{num: 0}; z.num < 1; { ident(z)\nbreak }\nident(true)':                  'Foo bool'
+		'for z := 0; z < 1; z = next(z) or { break } { ident(z) }\nident(true)':              'int bool'
+		'for z := 0; z < 2; z += if z > 5 { 9 } else { 1 } { ident(z) }\nident(true)':        'int bool'
+		'for z := 0; z < 2; z += if z > 5 { 9 } else if z > 4 { 8 } else { 1 } { ident(z) }': 'int'
+		'for z := 0; z < 2; z += unsafe { fs[0] } as int { ident(z) }\nident(true)':          'int bool'
+		'for z := 0; z < 2; z += unsafe { m["a"] } or { break } { ident(z) }\nident(true)':   'int bool'
+		'for y, z := 0, 1; y < 1; y++ { ident(z) }\nident(true)':                             'int bool'
+		'z := 3\nf := fn () string { z := "in"; return ident(z) }\nf()\nident(z)':            'string int'
+		'z := 3\nf := fn () { if true { z := "in"; ident(z) } }\nf()\nident(z)':              'string int'
+		'z := 3\nf := fn () { z := "in"\nif true { }\nident(z) }\nf()\nident(z)':             'string int'
+		'z := 3\nz := "w"\nf := fn () { }\nident(z)\nident(true)':                            'bool ?'
+		'z := "w"\nident(z.len)\nident(true)':                                                'bool ?'
+		'ident(1) }\nfn show(ident Foo) { f := fn () { }\nident("w")':                        'int'
+		'z := 3\nif true { y := "y"; both(z, y) }\nboth(z, z)':                               'int,string int,int'
+		'for x in xs { z := x }\nz := "a"\nif true { }\nident(z)':                            'string'
+		'for z := 0; z < 1; z++ { ident(z) } }\nfn show(z string) { if true { } ident(z)':    'int string'
 	} {
 		assert generic_call_scope_types('fn main() {\n${body}\n}\n') == expected, body
 	}
 	assert generic_call_scope_types('fn show(z int) {\nif true { y := "y"; ident(y) }\nident(z)\n}\n') == 'string int'
+	// A parameter ends with its function.
+	assert generic_call_scope_types('fn show(z int) { ident(z) }\nconst z = word()\nconst c = ident(z)\n') == 'int ?'
 }
 
 fn test_fastc_generic_call_reads_the_type_of_a_range_loop_variable() {
@@ -136,6 +153,80 @@ fn test_fastc_generic_call_reads_the_type_of_a_range_loop_variable() {
 	} {
 		assert generic_call_scope_types('fn run(small u8) {\n${body}\n}\n') == expected, body
 	}
+}
+
+fn test_fastc_generic_call_scan_reads_only_calls_it_can_type() {
+	for body, expected in {
+		'w("ident")\nident(1)':              'int'
+		'm.ident(1)\nident(true)':           'bool'
+		'g(ident)\nident(1)':                'int ?'
+		'ident[int](1)\nident["a"](1)':      'int ?'
+		'ident[[]int](xs)\nident(1)':        'int ?'
+		'ident[int; 1](xs)\nident(true)':    'bool ?'
+		'ident(-1)\nident(1)':               'int ?'
+		'z := 3\nident(&z)\nident(1)':       'int ?'
+		'g(both)\nident(1)':                 'int ?'
+		'g(ident, 3)\nident(true)':          'bool ?'
+		'ident(unsafe { 3 })\nident(true)':  'bool ?'
+		'w("\${a}ident\${b}")\nident(1)':    'int'
+		'fs[0] := 3\nident(0)\nident(true)': 'int bool'
+	} {
+		assert generic_call_scope_types('fn main() {\n${body}\n}\n') == expected, body
+	}
+	ident := 'fn ident[T](x T) T { return x }\n'
+	both := 'fn both[A, B](a A, b B) string { return "" }\n'
+	not_inferred := 'fastc cannot infer generic type arguments for `both` in scope.v; use explicit type arguments'
+	// A call inside a generic function gets its type with that function.
+	pair := 'fn pair[A, B](a A, b B) { ident(a)\nident(b) }\n'
+	assert generic_call_types([pair + ident + 'fn main() { ident(1) }\n'], 2) == 'int ?'
+	assert generic_call_types(['fn both[A, B](a A, b B) string { return both(a, b) }\n'], 1) == '?'
+	// Outside one, a call with several type parameters has to be typed.
+	assert generic_call_types([both + 'fn main() { both(1) }\n'], 1) == not_inferred
+	assert generic_call_types(['fn main() { both(xs, xs) }\n' + both], 1) == not_inferred
+	assert generic_call_types([both, 'fn main() { both(xs, xs) }\n'], 1) == not_inferred
+	untyped := 'fn both[A, B](n int, b B) string { return "" }\n'
+	assert generic_call_types([untyped + 'fn main() { both(1, "w") }\n'], 1) == not_inferred
+	// The first argument is not the one typed by `T`.
+	nth := 'fn nth[T](n int, x T) T { return x }\n'
+	assert generic_call_types([nth + 'fn main() { nth(3, "w") }\n'], 1) == '?'
+}
+
+fn test_fastc_generic_call_scan_matches_a_method_by_its_receiver() {
+	method := 'struct Foo { num int }\nfn (f Foo) pick[T](x T) T { return x }\n'
+	for function, expected in {
+		'fn show(f Foo) { f.pick(3) }\n':               'int'
+		// Another type's method, and a plain function, of the same name.
+		'fn show(g Bar) { g.pick(3) }\n':               ''
+		'fn show(f Foo) { println(f.num)\npick(3) }\n': ''
+	} {
+		assert generic_call_types([method + function], 1) == expected, function
+	}
+}
+
+fn test_fastc_generic_call_scan_records_where_each_call_is() {
+	prefs := pref.new_preferences()
+	generics := 'fn ident[T](x T) T { return x }\nfn both[A, B](a A, b B) { }\n'
+	calls := 'fn main() { ident[int](1)\nident(2)\nboth(3, true) }\n'
+	mut by_name := map[string]FastcGenericFn{}
+	for generic in fastc_scan_generic_fns(generics, 'a.v', prefs, 0) {
+		by_name[generic.name] = generic
+	}
+	scan := fastc_scan_generic_calls_of_file([
+		FastcSourceFile{
+			path:   'a.v'
+			source: generics
+		},
+		FastcSourceFile{
+			path:   'b.v'
+			source: calls
+		},
+	], prefs, 1, by_name)
+	assert scan.error_message == ''
+	assert scan.calls.map('${it.source_index}:${it.name}:${calls[it.start..it.end]}') == [
+		'1:ident:ident[int]',
+		'1:ident:ident',
+		'1:both:both',
+	]
 }
 
 const generic_call_scope_readable = '
