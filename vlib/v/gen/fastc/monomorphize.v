@@ -128,6 +128,19 @@ fn fastc_mark_entry_generics(mut generics map[string]FastcGenericMethodSource, s
 	}
 }
 
+// fastc_scan_argument_token returns the next token of a call's arguments, without the `;` that the
+// scanner adds at the end of a line before a `)`. A `;` written there stays, as it is an error in V.
+fn fastc_scan_argument_token(mut look scanner.Scanner) token.Token {
+	tok := look.scan()
+	if tok == .semicolon && look.src[look.pos] != `;` {
+		mut next := look
+		if next.scan() == .rpar {
+			return look.scan()
+		}
+	}
+	return tok
+}
+
 // fastc_mono_argument_tokens reads one call argument and the `,` or `)` after it.
 fn fastc_mono_argument_tokens(mut look scanner.Scanner) []FastcExpressionToken {
 	mut tokens := []FastcExpressionToken{}
@@ -135,7 +148,7 @@ fn fastc_mono_argument_tokens(mut look scanner.Scanner) []FastcExpressionToken {
 	mut brackets := 0
 	mut braces := 0
 	for {
-		tok := look.scan()
+		tok := fastc_scan_argument_token(mut look)
 		if tok == .eof || (parens == 0 && brackets == 0 && braces == 0 && tok in [
 			.comma,
 			.rpar,
@@ -2088,7 +2101,7 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 				// A bare variable argument (`f(x)`) or a struct-literal argument
 				// (`f(Foo{...})`); peek one token to tell them apart.
 				argument_name := s.lit
-				next_token := s.scan()
+				next_token := fastc_scan_argument_token(mut s)
 				if next_token == .lcbr {
 					concrete = flat.source_type_id(argument_name)
 				} else if next_token in [.comma, .rpar] && argument_name !in var_ambiguous {
@@ -2613,7 +2626,7 @@ fn fastc_call_unknowns_are_variables(after_open scanner.Scanner, indexes []int, 
 				depth--
 			}
 			tokens++
-			tok = s.scan()
+			tok = fastc_scan_argument_token(mut s)
 		}
 		single_tokens << tokens == 1
 		if tok != .comma {
@@ -2642,7 +2655,7 @@ fn fastc_call_argument_simple_types(mut s scanner.Scanner, var_types map[string]
 		mut argument_type := fastc_infer_literal_type(tok, s.lit)
 		first_lit := s.lit
 		first_tok := tok
-		tok = s.scan()
+		tok = fastc_scan_argument_token(mut s)
 		mut single := true
 		mut numeric_expression := argument_type in [flat.source_type_int, flat.source_type_f64] || first_tok in [
 			.lpar,
@@ -2685,7 +2698,7 @@ fn fastc_call_argument_simple_types(mut s scanner.Scanner, var_types map[string]
 				}
 			}
 			single = false
-			tok = s.scan()
+			tok = fastc_scan_argument_token(mut s)
 		}
 		if argument_type == 0 && single && first_tok == .name && first_lit !in var_ambiguous {
 			argument_type = var_types[first_lit] or { u32(0) }

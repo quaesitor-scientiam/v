@@ -372,6 +372,82 @@ fn test_fastc_directory_build_types_a_generic_call_by_its_variables() {
 	assert run.output.trim_space().split_into_lines() == expected
 }
 
+// The scanner adds a `;` at the line end before a `)` on its own line, which is no part of the
+// argument.
+fn test_fastc_directory_build_types_a_generic_call_closed_on_its_own_line() {
+	$if !macos && !linux {
+		return
+	}
+	mut body := ''
+	mut expected := []string{}
+	for call, line in {
+		'one_type(\n5\n)':                          '5s'
+		'one_type(\nz\n)':                          '3s'
+		'one_type(\nz // note\n\n)':                '3s'
+		'one_type(\nz,\n)':                         '3s'
+		'one_type(\nnumber()\n)':                   '0.5s'
+		'one_type(\n(z\n)\n)':                      '3s'
+		'one_type(\nadd(\nz,\n2\n)\n)':             '5s'
+		'one_type(\none_type(\nz\n)\n)':            '3ss'
+		'both(\nz,\ny\n)':                          '30.5'
+		'both(\nz,\ny,\n)':                         '30.5'
+		'both(\n5,\n"x"\n)':                        '5x'
+		'both(\n5,\nz\n)':                          '53'
+		'both(\n1 + 0.5,\n2 * 3\n)':                '1.56'
+		'both(\n5,\nFoo{num: 3}\n).len':            '18'
+		'both[int, string](\nz,\n"x"\n)':           '3x'
+		'second(\n"q",\nz\n)':                      '3'
+		'(spawn both(\nz,\n"x"\n)).wait()':         '3x'
+		'doubled(\nf\n)':                           '8'
+		'h.keep_of(\nz\n)':                         '3'
+		'one_type({\nKind.one: z\n.two: 4\n})':     '{one: 3, two: 4}s'
+		'one_type({\n"a": z\n"b": 4\n})':           "{'a': 3, 'b': 4}s"
+		'count(\n[1, 2]\n)':                        '2'
+		'total(\n1,\nz\n)':                         '4'
+		'if z > 5 { "" } else { one_type(\nz\n) }': '3s'
+	} {
+		body += 'println(${call})\n'
+		expected << line
+	}
+	source := generic_on_demand_prelude + generic_on_demand_functions + '
+struct Keeper {}
+
+fn (k Keeper) keep_of[T](a T) T {
+	return a
+}
+
+fn total[T](n int, a T) T {
+	return a + n
+}
+
+fn main() {
+z := add(1, 2)
+y := number()
+f := make()
+h := Keeper{}
+${body}mut g := make()
+raise(
+mut g
+)
+bump(
+mut g,
+z
+)
+println(g.num)
+}
+'
+	expected << '8'
+	build, program := generic_on_demand_build('split', {
+		'v.mod':           "Module { name: 'split' }"
+		'main.v':          source.replace_once('module main', 'module main\n\nimport helper')
+		'helper/helper.v': generic_on_demand_helper
+	}, '')
+	assert build.exit_code == 0, build.output
+	run := cmdexec.run(program, [])
+	assert run.exit_code == 0, run.output
+	assert run.output.trim_space().split_into_lines() == expected
+}
+
 // The untyped function would print addresses, so a call that stays untyped has to be refused.
 fn test_fastc_directory_build_refuses_a_generic_call_it_cannot_type() {
 	$if !macos && !linux {
@@ -452,6 +528,10 @@ fn test_fastc_call_scan_hands_over_only_calls_untyped_by_a_variable() {
 			both + 'fn main() { both(z.x, 1) }\n':                                                        false
 			both + 'fn main() { both(1 + number(), z) }\n':                                               false
 			both + 'fn main() { both([1], z) }\n':                                                        false
+			both + 'fn main() { both(\nz,\n1\n) }\n':                                                     true
+			both + 'fn main() { both(\n1,\nz\n) }\n':                                                     true
+			both + 'fn main() { both(1, z;) }\n':                                                         false
+			both + 'fn main() { both(z, f(\n1\n)\n) }\n':                                                 false
 			both + 'fn main() { both(z) }\n':                                                             false
 			both + 'fn main() { both(y':                                                                  false
 			both + 'fn main() { both((y':                                                                 false

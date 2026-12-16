@@ -273,6 +273,27 @@ fn test_fastc_generic_call_scan_records_where_each_call_is() {
 	]
 }
 
+// A `)` on its own line follows a `;` of the scanner. One written in the source is an error in V.
+fn test_fastc_generic_call_scan_types_a_call_closed_on_its_own_line() {
+	for call, types in {
+		'ident(\nz\n)':                  'int'
+		'ident(\nz // note\n)':          'int'
+		'ident(\nmut z\n)':              'int'
+		'ident(\nFoo{num: 1}\n)':        'Foo'
+		'ident(\n"w"\n)':                'string'
+		'ident(z;)':                     '?'
+		'ident(z; \n)':                  '?'
+		'both(\nz,\n"w"\n)':             'int,string'
+		'both(\n"w",\nz\n)':             'string,int'
+		'both(\n1 + 0.5,\n2 * 3\n)':     'f64,int'
+		'both(\nz,\nFoo{\nnum: 1\n}\n)': 'int,Foo'
+		'both(\nz,\nmut z\n)':           'int,int'
+	} {
+		assert generic_call_scope_types('fn main() {\nz := 3\n${call}\n}\n') == types, call
+	}
+	assert generic_call_scope_types('fn main() {\nz := 3\nboth("w", z;)\n}\n').contains('cannot infer generic type arguments')
+}
+
 const generic_call_scope_readable = '
 fn main() {
 	if true {
