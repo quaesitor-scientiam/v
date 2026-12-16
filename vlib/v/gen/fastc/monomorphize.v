@@ -1858,10 +1858,13 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 	mut in_function := false
 	mut tok := s.scan()
 	for tok != .eof {
-		if brace_depth == 0 && tok in [.key_fn, .key_const, .key_struct, .key_union, .key_enum,
-			.key_global] {
+		if tok == .key_fn && brace_depth == 0 {
 			// A function literal stands after another token.
-			in_function = tok == .key_fn && previous in [.unknown, .semicolon, .key_pub]
+			in_function = previous in [.unknown, .semicolon, .key_pub]
+		} else if previous != .dollar && tok in [.key_const, .key_struct, .key_union, .key_enum,
+			.key_global] {
+			// At any depth: a top-level `$if` holds declarations too.
+			in_function = false
 		}
 		if tok == .dot {
 			before_dot_receiver = previous_lit

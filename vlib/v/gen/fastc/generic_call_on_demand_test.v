@@ -467,6 +467,20 @@ fn test_fastc_directory_build_refuses_a_generic_call_it_cannot_type() {
 	}
 }
 
+// A constant or a field default in a `$if` outside functions is refused as anywhere else.
+fn test_fastc_directory_build_refuses_an_untyped_generic_call_in_a_top_level_comptime_if() {
+	$if !macos && !linux {
+		return
+	}
+	for i, declaration in ['const text = both(start, 1)', 'struct Text {\ntext string = both(start, 1)\n}'] {
+		build, _ := generic_on_demand_build('refused_comptime_${i}', {
+			'main.v': '${generic_on_demand_prelude}\nconst start = 5\n\nfn before() int {\nreturn 1\n}\n\n\$if macos || linux {\n${declaration}\n}\n\nfn main() {\nprintln(before())\n}\n'
+		}, '')
+		assert build.exit_code != 0, declaration
+		assert build.output.contains('cannot infer generic type arguments for `both`'), build.output
+	}
+}
+
 // The call scan does not read the calls of an imported generic function: they stay untyped.
 fn test_fastc_directory_build_leaves_the_calls_of_an_imported_generic() {
 	$if !macos && !linux {
@@ -543,6 +557,17 @@ fn test_fastc_call_scan_hands_over_only_calls_untyped_by_a_variable() {
 			both + 'fn C.f()\n__global answer = both(z, 2)\n':                                            false
 			both + 'const answer = fn () string { return both(z, 2) }\n':                                 false
 			both + 'const answers = [fn () string { return both(z, 2) }]\n':                              false
+			both + 'fn C.f()\n\$if macos {\nconst answer = both(z, 2)\n}\n':                              false
+			both + 'fn C.f()\n\$if macos {\n\$if x64 {\npub const answer = both(z, 2)\n}\n}\n':           false
+			both + 'fn C.f()\n\$if windows {\nfn C.g()\n} \$else {\nconst answer = both(z, 2)\n}\n':      false
+			both + 'fn C.f()\n\$if macos {\nstruct Foo {\na string = both(z, 2)\n}\n}\n':                 false
+			both + 'fn C.f()\n\$if macos {\nunion Foo {\na string = both(z, 2)\n}\n}\n':                  false
+			both + 'fn C.f()\n\$if macos {\nenum Foo {\na = both(z, 2).len\n}\n}\n':                      false
+			both + 'fn C.f()\n\$if macos {\n__global answer = both(z, 2)\n}\n':                           false
+			both + '\$if macos {\nconst answer = 1\n}\nfn main() { both(z, 2) }\n':                       true
+			both + 'fn C.f()\n\$if macos {\nfn run() { both(z, 2) }\n}\n':                                true
+			both + 'fn main() { \$if Foo is \$struct { both(z, 2) } }\n':                                 true
+			both + 'fn main() { \$if Foo is \$enum { g() } \$else { both(z, 2) } }\n':                    true
 			both + 'fn main() { f = fn () { g() }\nboth(z, 2) }\n':                                       true
 			both + 'pub fn run() { both(z, 2) }\n':                                                       true
 			'fn main() { both(z, 2) }\n' + both:                                                          true
