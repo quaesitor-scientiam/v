@@ -47,6 +47,8 @@ struct FastcGenericMethodSource {
 	type_param_parameter_index int
 	source                     string
 	params_source              string
+	// Whether the call scan reads this function's calls: those it cannot type are typed here.
+	in_entry_module bool
 }
 
 // fastc_collect_generic_method_source_chunk indexes the generic methods and free
@@ -112,11 +114,22 @@ fn fastc_collect_generic_methods_in_file(source_file FastcSourceFile, prefs &pre
 	}
 }
 
-// mono_argument_type infers the first argument's concrete type for an on-demand
-// generic call, reading from a scanner positioned just after the opening `(`.
-// Collecting the complete expression lets ordinary FastC inference handle compound
-// numeric operands and indexed members as well as literals and bare locals.
-fn (g &Parser) mono_argument_type(mut look scanner.Scanner, is_mut_generic_value bool) u32 {
+// fastc_mark_entry_generics marks the generic functions whose calls the call scan reads, those of
+// the program's own module.
+fn fastc_mark_entry_generics(mut generics map[string]FastcGenericMethodSource, sources []FastcSourceFile, prefs &pref.Preferences) {
+	for key in generics.keys() {
+		generic := generics[key] or { continue }
+		if fastc_is_entry_module(sources, generic.module_name, prefs) {
+			generics[key] = FastcGenericMethodSource{
+				...generic
+				in_entry_module: true
+			}
+		}
+	}
+}
+
+// fastc_mono_argument_tokens reads one call argument and the `,` or `)` after it.
+fn fastc_mono_argument_tokens(mut look scanner.Scanner) []FastcExpressionToken {
 	mut tokens := []FastcExpressionToken{}
 	mut parens := 0
 	mut brackets := 0
@@ -143,6 +156,15 @@ fn (g &Parser) mono_argument_type(mut look scanner.Scanner, is_mut_generic_value
 			else {}
 		}
 	}
+	return tokens
+}
+
+// mono_argument_type infers the first argument's concrete type for an on-demand
+// generic call, reading from a scanner positioned just after the opening `(`.
+// Collecting the complete expression lets ordinary FastC inference handle compound
+// numeric operands and indexed members as well as literals and bare locals.
+fn (g &Parser) mono_argument_type(mut look scanner.Scanner, is_mut_generic_value bool) u32 {
+	tokens := fastc_mono_argument_tokens(mut look)
 	if tokens.len == 0 {
 		return u32(0)
 	}
@@ -515,7 +537,7 @@ fn (mut g Parser) queue_explicit_mono_function(tokens []FastcExpressionToken) ?s
 	if tokens.len == 0 || tokens.last().tok != .name {
 		return none
 	}
-	function_key := g.function_key_for_call(tokens, tokens.len - 1)
+	function_key := g.generic_function_key(tokens)
 	source := g.generic_method_sources[function_key] or { return none }
 	if source.receiver_type != 0 {
 		return none
@@ -544,13 +566,29 @@ fn (mut g Parser) queue_explicit_mono_function(tokens []FastcExpressionToken) ?s
 	return g.queue_mono_function(function_key, flat.source_type_id(arguments.join(',')))
 }
 
-// queue_implicit_mono_function specializes a single-parameter generic free function whose
-// argument reveals its type, such as json2's `encode(value)`.
+// generic_function_key returns the key of the function the last of `tokens` names, or '' where it
+// names a field or method of a value.
+fn (g &Parser) generic_function_key(tokens []FastcExpressionToken) string {
+	function_key := g.function_key_for_call(tokens, tokens.len - 1)
+	if tokens.len > 1 && tokens[tokens.len - 2].tok == .dot
+		&& function_key == g.unqualified_function_key(tokens.last().lit) {
+		return ''
+	}
+	return function_key
+}
+
+// fastc_joined_type_arguments names several type arguments as one concrete type, `int,string`.
+fn fastc_joined_type_arguments(concretes []u32) u32 {
+	return flat.source_type_id(flat.TypeTextList{ ids: concretes }.names().join(','))
+}
+
+// queue_implicit_mono_function specializes a generic free function whose arguments reveal its
+// types, such as json2's `encode(value)`.
 fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?string {
 	if tokens.len == 0 || tokens.last().tok != .name {
 		return none
 	}
-	function_key := g.function_key_for_call(tokens, tokens.len - 1)
+	function_key := g.generic_function_key(tokens)
 	source := g.generic_method_sources[function_key] or { return none }
 	if source.receiver_type != 0 || source.type_param_parameter_index < 0 {
 		return none
@@ -559,6 +597,7 @@ fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?s
 	if look.scan() != .lpar {
 		return none
 	}
+	arguments := look
 	base := g.functions[function_key] or { return none }
 	parameter_index := source.type_param_parameter_index
 	if parameter_index >= base.parameter_types.ids.len {
@@ -567,7 +606,7 @@ fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?s
 	parameter_is_mut := parameter_index < base.parameter_mutability.len && base.parameter_mutability[parameter_index]
 	argument_type := g.mono_argument_type_at(mut look, parameter_index, parameter_is_mut)
 	concrete := if source.type_param.contains(',') {
-		g.infer_mono_map_arguments(source, argument_type)
+		g.infer_mono_type_arguments(source, base, argument_type, arguments)
 	} else {
 		fastc_infer_generic_type_from_parameter(base.parameter_types.ids[parameter_index], argument_type)
 	}
@@ -575,6 +614,92 @@ fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?s
 		return none
 	}
 	return g.queue_mono_function(function_key, concrete)
+}
+
+// infer_mono_type_arguments infers several type parameters, from one map argument of
+// `argument_type` or each from an argument of its own.
+fn (g &Parser) infer_mono_type_arguments(source FastcGenericMethodSource, base FastcFunctionSignature, argument_type u32, arguments scanner.Scanner) u32 {
+	concrete := g.infer_mono_map_arguments(source, argument_type)
+	if concrete != 0 || !source.in_entry_module {
+		return concrete
+	}
+	return g.infer_mono_exact_arguments(source, base, arguments)
+}
+
+// infer_mono_exact_arguments infers each of several type parameters from the first argument whose
+// parameter is typed by just it, `arguments` standing after the call's `(`. It returns 0 when one
+// has no such parameter or its argument no known type.
+fn (g &Parser) infer_mono_exact_arguments(source FastcGenericMethodSource, base FastcFunctionSignature, arguments scanner.Scanner) u32 {
+	mut concretes := []u32{}
+	for index in fastc_params_exact_type_param_indexes(source.params_source, source.type_param, g.prefs) {
+		if index < 0 {
+			return u32(0)
+		}
+		mut look := arguments
+		// Only a `mut` parameter takes a `mut` argument.
+		argument_type := g.mono_argument_type_at(mut look, index, true)
+		concrete := fastc_infer_generic_type_from_parameter(base.parameter_types.ids[index], argument_type)
+		if concrete == 0 || !g.argument_type_is_exact(arguments, index, concrete) {
+			return u32(0)
+		}
+		concretes << concrete
+	}
+	return fastc_joined_type_arguments(concretes)
+}
+
+// argument_type_is_exact reports whether `typ` says all there is to know about argument `index`,
+// which the call has. A function reads as a plain `voidptr`, a name such as `@FN` as an integer, and
+// one with an `if` in it may read as the condition.
+fn (g &Parser) argument_type_is_exact(arguments scanner.Scanner, index int, typ u32) bool {
+	mut look := arguments
+	mut tokens := []FastcExpressionToken{}
+	for _ in 0 .. index + 1 {
+		tokens = fastc_mono_argument_tokens(mut look)
+	}
+	if tokens[0].tok == .key_mut {
+		tokens = tokens[1..].clone()
+	}
+	if tokens[0].lit.starts_with('@') || tokens.any(it.tok == .key_if) {
+		return false
+	}
+	return typ != flat.source_type_voidptr || g.callable_signature_for_expression(tokens) == none
+}
+
+// specialized_call_name returns the name of the instance that a call of `name` runs, or `name`
+// itself. The parser stands on the token after the name, and past its type arguments when there
+// is an instance.
+fn (mut g Parser) specialized_call_name(name string) !string {
+	call_name := [FastcExpressionToken{
+		tok: .name
+		lit: name
+	}]
+	// The recognizers scan from the token after the name.
+	saved_scan := g.s
+	g.s.offset = g.s.pos
+	specialized := g.queue_expression_monomorphization(call_name)
+	g.s = saved_scan
+	mono := specialized or {
+		g.check_generic_call_types(call_name, g.tok)!
+		return name
+	}
+	if g.tok == .lsbr {
+		g.skip_balanced(.lsbr, .rsbr)!
+	}
+	return mono
+}
+
+// check_generic_call_types refuses the call the last of `tokens` names when it is one of a generic
+// function with several type parameters that got no instance: the untyped function cannot stand
+// in for it. `next` is the token after the name. As in the call scan, a call in the body of a
+// generic function passes, for it may need no type.
+fn (g &Parser) check_generic_call_types(tokens []FastcExpressionToken, next token.Token) ! {
+	if next !in [.lpar, .lsbr] || g.in_generic_placeholder || g.in_generic_instance {
+		return
+	}
+	source := g.generic_method_sources[g.generic_function_key(tokens)] or { return }
+	if source.in_entry_module && source.type_param.contains(',') {
+		return error('fastc cannot infer generic type arguments for `${source.name}` in ${g.path}; use explicit type arguments')
+	}
 }
 
 fn (mut g Parser) queue_mono_function(function_key string, concrete u32) ?string {
@@ -642,6 +767,11 @@ fn (g &Parser) mono_struct_instance_signature(source FastcGenericMethodSource, c
 	if !several && !instance.source[..header_end].contains('_mono_') {
 		return none
 	}
+	return g.mono_signature(source, instance)
+}
+
+// mono_signature reads the signature of `instance`, a specialized declaration of `source`.
+fn (g &Parser) mono_signature(source FastcGenericMethodSource, instance FastcSourceFile) ?FastcFunctionSignature {
 	mut signatures := map[string]FastcFunctionSignature{}
 	collect_function_signatures(instance.source, source.path, FastcSourceHeader{
 		module_name: source.module_name
@@ -666,28 +796,18 @@ fn (g &Parser) mono_parameter_types(source FastcGenericMethodSource, concrete u3
 	if source.type_param_parameter_index >= 0 && index < fallback.len {
 		fallback[index] = fastc_specialized_generic_result_type(fallback[index], concrete)
 	}
-	mut signatures := map[string]FastcFunctionSignature{}
-	instance := g.render_mono_method(source, concrete)
-	collect_function_signatures(instance.source, source.path,
-		FastcSourceHeader{
-			module_name: source.module_name
-			imports:     source.imports
-		}, g.prefs, []int{}, g.declared_types, g.declared_type_c_names, map[string]bool{},
-		mut signatures) or { return fallback }
-	for _, signature in signatures {
-		mut parameters := signature.parameter_types.ids.clone()
-		for i, typ in parameters {
-			if i < base.parameter_generic_values.len && base.parameter_generic_values[i] && i < base.parameter_mutability.len && base.parameter_mutability[i] {
-				for concrete_type in flat.source_type_syntax(concrete).plain_comma_parts() {
-					if flat.source_type_query(concrete_type).has(.c_pointer_suffix) && typ == concrete_type {
-						parameters[i] = flat.source_type_composition_two(.concat, typ, flat.source_type_id('*'))
-					}
+	signature := g.mono_signature(source, g.render_mono_method(source, concrete)) or { return fallback }
+	mut parameters := signature.parameter_types.ids.clone()
+	for i, typ in parameters {
+		if i < base.parameter_generic_values.len && base.parameter_generic_values[i] && i < base.parameter_mutability.len && base.parameter_mutability[i] {
+			for concrete_type in flat.source_type_syntax(concrete).plain_comma_parts() {
+				if flat.source_type_query(concrete_type).has(.c_pointer_suffix) && typ == concrete_type {
+					parameters[i] = flat.source_type_composition_two(.concat, typ, flat.source_type_id('*'))
 				}
 			}
 		}
-		return parameters
 	}
-	return fallback
+	return parameters
 }
 
 // fastc_infer_generic_type_from_parameter extracts the concrete type argument from
@@ -1657,7 +1777,7 @@ fn fastc_params_type_param_index(params_source string, type_param string, prefs 
 fn fastc_infer_literal_type(tok token.Token, lit string) u32 {
 	return match tok {
 		.number {
-			if lit.contains('.') {
+			if fastc_number_is_float(lit) {
 				flat.source_type_f64
 			} else {
 				flat.source_type_int
@@ -1720,8 +1840,16 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 	// The identifier just before a `.` — the receiver of a `recv.method(...)` call, used
 	// to look up the receiver's type and confirm a generic-method call.
 	mut before_dot_receiver := ''
+	// Whether the declaration being read is a function. A call elsewhere, in a constant or a
+	// field's default, is not typed by the parser.
+	mut in_function := false
 	mut tok := s.scan()
 	for tok != .eof {
+		if brace_depth == 0 && tok in [.key_fn, .key_const, .key_struct, .key_union, .key_enum,
+			.key_global] {
+			// A function literal stands after another token.
+			in_function = tok == .key_fn && previous in [.unknown, .semicolon, .key_pub]
+		}
 		if tok == .dot {
 			before_dot_receiver = previous_lit
 		}
@@ -1915,7 +2043,9 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 						break
 					}
 				}
-				if !inside_generic {
+				// In a directory build the parser types a function's call when only variables are unknown.
+				typed_on_demand := prefs.building_v && in_function && fastc_call_unknowns_are_variables(s, generic.type_param_argument_indexes, argument_types)
+				if !inside_generic && !typed_on_demand {
 					return error('fastc cannot infer generic type arguments for `${name}` in ${path}; use explicit type arguments')
 				}
 				unresolvable[name] = true
@@ -2461,6 +2591,42 @@ fn fastc_params_exact_type_param_indexes(params_source string, type_param string
 		tok = s.scan()
 	}
 	return indexes
+}
+
+// fastc_call_unknowns_are_variables reports whether each type parameter has a parameter typed by
+// just it, and every such argument without a type in `types` is one variable (`mut` or not). The
+// scanner stands just past the call's `(`.
+fn fastc_call_unknowns_are_variables(after_open scanner.Scanner, indexes []int, types []u32) bool {
+	mut s := after_open
+	mut single_tokens := []bool{}
+	mut tok := s.scan()
+	for {
+		if tok == .key_mut {
+			tok = s.scan()
+		}
+		mut tokens := 0
+		mut depth := 0
+		for tok != .eof && (depth > 0 || tok !in [.rpar, .comma]) {
+			if tok in [.lpar, .lsbr, .lcbr] {
+				depth++
+			} else if tok in [.rpar, .rsbr, .rcbr] {
+				depth--
+			}
+			tokens++
+			tok = s.scan()
+		}
+		single_tokens << tokens == 1
+		if tok != .comma {
+			break
+		}
+		tok = s.scan()
+	}
+	for index in indexes {
+		if index < 0 || index >= types.len || (types[index] == 0 && !single_tokens[index]) {
+			return false
+		}
+	}
+	return true
 }
 
 // fastc_call_argument_simple_types reads a call's arguments, the scanner just past its

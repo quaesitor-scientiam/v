@@ -24,6 +24,7 @@ fn (mut g Parser) run() !string {
 // parse (and any nested instances their own bodies queue via the `$for` unroll), appending
 // each one's C to `g.out` / `g.protos` by re-parsing it as an ordinary function or method.
 fn (mut g Parser) drain_pending_mono() ! {
+	g.in_generic_instance = true
 	for g.pending_mono.len > 0 {
 		req := g.pending_mono[0]
 		g.pending_mono = g.pending_mono[1..].clone()

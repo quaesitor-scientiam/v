@@ -1867,7 +1867,9 @@ mut:
 	anon_prototypes []string
 	// True while the drain re-parses a mono instance, so parse_function skips the
 	// reachability prune (the instance is used by definition — that is why it was queued).
-	in_mono_drain          bool
+	in_mono_drain bool
+	// True in the body of such an instance, unlike `in_mono_drain` not in a closure elsewhere.
+	in_generic_instance    bool
 	in_generic_placeholder bool
 }
 
@@ -2415,7 +2417,8 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut constant_sources := map[string]FastcDeclarationSource{}
 	mut constant_spans := map[string][]int{}
 	mut global_sources := map[string]FastcDeclarationSource{}
-	generic_method_sources := fastc_collect_generic_and_declaration_indexes(mut sources, prefs, mut declared_types, mut declared_kinds, mut enum_flags, mut params_structs, mut type_source_paths, mut type_sources, mut constants, mut public_constants, mut constant_sources, mut constant_spans, mut global_sources, mut globals, mut public_globals)!
+	mut generic_method_sources := fastc_collect_generic_and_declaration_indexes(mut sources, prefs, mut declared_types, mut declared_kinds, mut enum_flags, mut params_structs, mut type_source_paths, mut type_sources, mut constants, mut public_constants, mut constant_sources, mut constant_spans, mut global_sources, mut globals, mut public_globals)!
+	fastc_mark_entry_generics(mut generic_method_sources, sources, prefs)
 	timer.mark('declaration_indexes')
 	// builtin declares IError as `pub struct C.IError`, which the index does not record, so
 	// signatures such as `fn f() IError` in selfhost sources would be undeclared. The arm64 path
@@ -2739,7 +2742,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// the source-level reachability keeps every function sharing a used name.
 	prune_unreachable := prefs.building_v
 	function_ids := if prune_unreachable {
-		fastc_function_id_table(functions, function_c_names, declared_kinds)
+		fastc_function_id_table(functions, function_c_names, declared_kinds, generic_method_sources)
 	} else {
 		map[string]int{}
 	}
@@ -5376,7 +5379,7 @@ fn fastc_partition_c_directive_ranges(total_len int, lines []FastcCDirectiveLine
 // calls spell them.
 const fastc_native_bridge_prefix = 'v_native_bridge_'
 
-fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function_c_names map[string]string, declared_kinds map[u32]FastcDeclaredTypeKind) map[string]int {
+fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function_c_names map[string]string, declared_kinds map[u32]FastcDeclaredTypeKind, generic_method_sources map[string]FastcGenericMethodSource) map[string]int {
 	mut ids := map[string]int{}
 	ids.reserve(u32(functions.len))
 	for key, signature in functions {
@@ -5392,9 +5395,10 @@ fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function
 		}
 		c_name := if compact_name := function_c_names[key] {
 			compact_name
-		} else if !key.contains('.') {
+		} else if !key.contains('.') && key !in generic_method_sources {
 			// A main-module function stays out of the index, so its definition is
-			// always kept.
+			// always kept. A generic one is not: its untyped copy may be no C, and is
+			// only needed where a call got no instance.
 			continue
 		} else {
 			fastc_signature_c_name(key, signature)

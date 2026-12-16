@@ -2479,6 +2479,9 @@ fn (mut g Parser) render_expression_stream_token(mut expression_tokens []FastcEx
 			expression_tokens[expression_tokens.len - 1].lit = mono
 			monomorphized_name = true
 			g.consume_monomorphized_type_arguments()
+		} else {
+			mut after_name := g.s
+			g.check_generic_call_types(expression_tokens, after_name.scan())!
 		}
 	}
 	if !monomorphized_name && g.selfhost && g.tok == .name && previous_token == .dot
@@ -2596,19 +2599,7 @@ fn (mut g Parser) read_expression_with_prefix_mode_impl(prefix string, stops []t
 		if g.selfhost && g.tok in [.lpar, .lsbr] && prefix in g.generic_method_names {
 			// Simple statements consumed their first name before entering this
 			// reader. Queue that call just as the ordinary name-token path does.
-			saved_scan := g.s
-			g.s.offset = g.s.pos
-			specialized := g.queue_expression_monomorphization([FastcExpressionToken{
-				tok: .name
-				lit: prefix
-			}])
-			g.s = saved_scan
-			if mono := specialized {
-				prefix_name = mono
-				if g.tok == .lsbr {
-					g.skip_balanced(.lsbr, .rsbr)!
-				}
-			}
+			prefix_name = g.specialized_call_name(prefix)!
 		}
 		mut prefix_source := g.resolved_expression_name(prefix_name, .unknown)
 		if g.tok in [.inc, .dec] {

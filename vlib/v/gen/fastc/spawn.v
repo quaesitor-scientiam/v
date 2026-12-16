@@ -185,6 +185,7 @@ fn (mut g Parser) read_spawn_expression() !string {
 			return g.unsupported('spawn on unimported qualifier `${callee}`')
 		}
 	} else {
+		callee = g.specialized_call_name(callee)!
 		function_key = g.unqualified_function_key(callee)
 	}
 	signature := g.functions[function_key] or {
