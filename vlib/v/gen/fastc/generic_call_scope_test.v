@@ -75,6 +75,35 @@ fn test_fastc_generic_call_does_not_use_the_type_of_a_local_from_a_closed_block(
 		'if true { z := 3; ident(z) }\nfor z in ["q"] { ident(z) }':                                                     'int ?'
 		'for z := 0; z < 1; z++ { ident(z) }\nz := word()\nident(z)':                                                    'int ?'
 		'if true { c := "in"; ident(c) }\nident(c)':                                                                     'string ?'
+		// A header that spans lines, where the scanner adds a `;` to some line ends.
+		'for z := 0; z < next(\n1\n); z++ { ident(z) }\nz := word()\nident(z)':                                          'int ?'
+		'for z := 0; z < next(1 // one\n); z++ { ident(z) }\nz := word()\nident(z)':                                     'int ?'
+		'for z := next(\n1\n); z < 3; z++ { ident(z) }\nz := word()\nident(z)':                                          '?'
+		'for z := 0; (\nz < 2\n); z++ { ident(z) }\nz := word()\nident(z)':                                              'int ?'
+		'for z := 0; z < [\n2,\n3\n][0]; z++ { ident(z) }\nz := word()\nident(z)':                                       'int ?'
+		'for z := 0; z < 2; z += next(\n1\n) { ident(z) }\nz := word()\nident(z)':                                       'int ?'
+		'for z := 0; z < Foo{\nnum: 2\n}.num; z++ { ident(z) }\nz := word()\nident(z)':                                  'int ?'
+		'for z := 0; z < foo\n.num; z++ { ident(z) }\nz := word()\nident(z)':                                            'int ?'
+		'for z := 0; z < 2\n&& z < 5; z++ { ident(z) }\nz := word()\nident(z)':                                          'int ?'
+		'for z := 0; z < 1\n\t+ 1; z++ { ident(z) }\nz := word()\nident(z)':                                             'int ?'
+		'for z := 0; z < 3\n\t- 1; z++ { ident(z) }\nz := word()\nident(z)':                                             'int ?'
+		'for z := 0; -2 < -z; z++ { ident(z) }\nif yes() { z := word()\nident(z) }':                                     'int ?'
+		'for z := 0; z < 2; z = next(z)\nor { break } { ident(z) }\nz := word()\nident(z)':                              'int ?'
+		'for z := 0; z < 2; z = Foo{num: 1}\n.num { ident(z) }\nz := word()\nident(z)':                                  'int ?'
+		'for z := 0; z < 2 { ident(z)\nz++ }\nz := word()\nident(z)':                                                    'int ?'
+		'for z := 0; ; z++ { ident(z)\nbreak }\nz := word()\nident(z)':                                                  'int ?'
+		'for z := 0; z < 2; z++, y++ { ident(z) }\nz := word()\nident(z)':                                               'int ?'
+		'for z := 0; z < 2\n{ ident(z) }\nz := word()\nident(z)':                                                        'int ?'
+		'for z := 0\nz < 2\nz++ { ident(z) }\nz := word()\nident(z)':                                                    'int ?'
+		'for z := 0; z < 2; z++\n{ ident(z) }\nz := word()\nident(z)':                                                   'int ?'
+		'for z := 0; z < next(\na: 1\nb: 2\n); z++ { ident(z) }\nz := word()\nident(z)':                                 'int ?'
+		'for z := 0; z < 2; z += "\${z}".len { ident(z) }\nz := word()\nident(z)':                                       'int ?'
+		// Another group in braces after the body, on the next line and on the line where the body ends.
+		'for z := 0; z < 1; z++ { ident(z) }\nif yes() { z := word()\nident(z) }':                                       'int ?'
+		'for z := 0; z < 1; z++ { ident(z) } if yes() { z := word()\nident(z) }':                                        'int ?'
+		'for z := 0; z < 1; z++ { ident(z) } y := h() or { z := word()\nident(z) }':                                     'int ?'
+		'if true { for z := 0; z < 1; z++ { ident(z) } } if yes() { z := word()\nident(z) }':                            'int ?'
+		'for z := 0; z < next(\n1\n); z++ { for y := 0; y < 2; y++ { ident(y) }\nident(z) }\ny := word()\nident(y)':     'int int ?'
 		// More than one way to end a loop header, and a function literal's blocks.
 		'for z := Foo{num: 0}; z.num < 1; { ident(z)\nbreak }\nz := word()\nident(z)':                                   'Foo ?'
 		'for z := 0; z < 1; z = next(z) or { break } { ident(z) }\nz := word()\nident(z)':                               'int ?'
@@ -82,8 +111,8 @@ fn test_fastc_generic_call_does_not_use_the_type_of_a_local_from_a_closed_block(
 		'for z := 0; z < 2; z += Foo{num: 1}.num { ident(z) }\nz := word()\nident(z)':                                   'int ?'
 		'for z := 0; z < 2; z += if z > 5 { 9 } else { 1 } { ident(z) }\nz := word()\nident(z)':                         'int ?'
 		'for z := 0; z < 1; z++ { ident(z) } z := word()\nident(z)':                                                     'int ?'
-		'for z := 0; z < 1; z++ { ident(z) }\n*p = 1\nz := word()\nident(z)':                                            'int ?'
-		'for z := 0; z < 1; z++ { ident(z) }\n(word()).len\nz := word()\nident(z)':                                      'int ?'
+		'for z := 0; z < 1; z++ { ident(z) } *p = 1\nz := word()\nident(z)':                                             'int ?'
+		'for z := 0; z < 1; z++ { ident(z) } (word()).len\nz := word()\nident(z)':                                       'int ?'
 		'for z := 0; z < 2; z += f(Foo{num: 1}) { ident(z) }\nz := word()\nident(z)':                                    'int ?'
 		'for z := 0; z < 2; z += g(Foo{num: 1}, 2) { ident(z) }\nz := word()\nident(z)':                                 'int ?'
 		'for z := 0; z < 2; z += [Foo{num: 1}][0].num { ident(z) }\nz := word()\nident(z)':                              'int ?'
@@ -150,9 +179,20 @@ fn test_fastc_generic_call_reads_the_type_of_a_range_loop_variable() {
 		'for z in 0 .. 2.5 { ident(z) }\nident(1)':                                            'int ?'
 		'for z in [0, 1] { ident(z) }\nident(1)':                                              'int ?'
 		'n := 2\nn := "w"\nfor z in 0 .. n { ident(z) }\nident(1)':                            'int ?'
+		// A range ends in an integer, so another type was read from a part of the local's value.
+		'n := "abc".len\nfor z in 0 .. n { ident(z) }\nident(1)':                              'int ?'
+		'n := Foo{num: 2}.num\nfor z in 0 .. n { ident(z) }\nident(1)':                        'int ?'
+		'n := ident(Foo{num: 2}).num\nfor z in 0 .. n { ident(z) }\nident(1)':                 'Foo int ?'
+		'a, n := "x", 2\nfor z in 0 .. n { ident(z) }\nident(1)':                              'int ?'
+		'if n := o { for z in 0 .. n { ident(z) } }\nident(1)':                                'int ?'
+		'n := 2\nfor z in 0 .. n { ident(z) }\nfor y in 0 .. small { ident(y) }':              'int u8'
 	} {
 		assert generic_call_scope_types('fn run(small u8) {\n${body}\n}\n') == expected, body
 	}
+	// An end of unknown type records nothing.
+	assert generic_call_scope_types('fn run(z string, big &int) {\nfor z in 0 .. big { }\nident(z)\n}\n') == 'string'
+	// A file that ends in a string in a loop's header, where the scanner stands past the last byte.
+	assert generic_call_scope_types('fn main() { ident(1)\nfor z := 0; z < "\${z}') == 'int'
 }
 
 fn test_fastc_generic_call_scan_reads_only_calls_it_can_type() {
@@ -201,6 +241,10 @@ fn test_fastc_generic_call_scan_matches_a_method_by_its_receiver() {
 	} {
 		assert generic_call_types([method + function], 1) == expected, function
 	}
+	// The receiver is a call's result, not the string before it.
+	text := 'fn (s string) pick[T](x T) T { return x }\n'
+	assert generic_call_types([text + 'fn show(s string) { s.pick(3) }\n'], 1) == 'int'
+	assert generic_call_types([text + 'fn show() { w("a").pick(3) }\n'], 1) == ''
 }
 
 fn test_fastc_generic_call_scan_records_where_each_call_is() {

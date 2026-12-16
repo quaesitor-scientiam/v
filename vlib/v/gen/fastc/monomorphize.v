@@ -983,21 +983,11 @@ struct FastcCallScanScope {
 	depth         int
 }
 
-// FastcLoopHeader is a `for` header being read that declares `local`: the brace depth of its `for` and
-// the `;` seen since. The first `{` after two of them is the body's or that of an expression before it.
-struct FastcLoopHeader {
-	local string
-	depth int
-mut:
-	semicolons int
-}
-
 // FastcBlockLocal is a local whose type the call scan recorded. It ends with the block whose
 // contents are at brace depth `depth`; one declared in a `for` header ends with the loop's body.
 struct FastcBlockLocal {
-	name           string
-	depth          int
-	in_loop_header bool
+	name  string
+	depth int
 }
 
 struct FastcConcretePair {
@@ -1717,8 +1707,8 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 	mut scopes := []FastcCallScanScope{}
 	// The locals recorded in `var_types` whose block is still open, innermost last.
 	mut block_locals := []FastcBlockLocal{}
-	// The `for` headers being read whose local ends with the loop, innermost last.
-	mut loop_headers := []FastcLoopHeader{}
+	// The local a `for` header declares, by the offset of the `{` of the loop's body.
+	mut loop_body_locals := map[int]string{}
 	mut brace_depth := 0
 	mut pending_var := ''
 	// `name := Foo{...}` is confirmed a struct-literal local only once the `{` after
@@ -1736,32 +1726,22 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 			before_dot_receiver = previous_lit
 		}
 		if tok == .lcbr {
-			if loop_headers.len > 0 && loop_headers.last().semicolons == 2 {
-				block_locals << FastcBlockLocal{
-					name:           loop_headers.pop().local
-					depth:          brace_depth + 1
-					in_loop_header: true
-				}
-			}
 			brace_depth++
-		} else if tok == .semicolon && loop_headers.len > 0 && loop_headers.last().depth == brace_depth {
-			loop_headers[loop_headers.len - 1].semicolons++
-		} else if tok == .key_for {
-			loop_local := fastc_loop_header_local(s)
-			if loop_local != '' {
-				loop_headers << FastcLoopHeader{
-					local: loop_local
+			if loop_local := loop_body_locals[s.pos] {
+				block_locals << FastcBlockLocal{
+					name:  loop_local
 					depth: brace_depth
 				}
 			}
-			range_local, range_type := fastc_range_loop_local(s, var_types, var_ambiguous)
+		} else if tok == .key_for {
+			loop_local := fastc_loop_header_local(s)
+			if loop_local != '' {
+				loop_body_locals[fastc_loop_body_start(s)] = loop_local
+			}
+			range_local, range_type, range_body_start := fastc_range_loop_local(s, var_types, var_ambiguous, locals)
 			if range_type != 0 {
 				fastc_record_var(range_local, range_type, mut var_types, mut var_ambiguous)
-				// Such a header has no `;` and no other `{` than the body's.
-				loop_headers << FastcLoopHeader{
-					local:      range_local
-					semicolons: 2
-				}
+				loop_body_locals[range_body_start] = range_local
 			}
 		} else if tok == .rcbr {
 			brace_depth--
@@ -1769,10 +1749,6 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 			// another one, with its own type. This comes before an enclosing function's
 			// variables are brought back, which are not the ended ones.
 			for block_locals.len > 0 && block_locals.last().depth > brace_depth {
-				if block_locals.last().in_loop_header && fastc_continues_loop_header(s) {
-					// The body is still to come.
-					break
-				}
 				var_types.delete(block_locals.pop().name)
 			}
 			// Leaving a function literal's body brings back the enclosing function's variables.
@@ -2213,14 +2189,48 @@ fn fastc_record_var(name string, typ u32, mut var_types map[string]u32, mut var_
 	}
 }
 
-// fastc_continues_loop_header reports whether the `}` `s` has just scanned belongs to an expression in a
-// `for` header, as in `i = next(i) or { break } {` and `i += Foo{n: 1}.n {`. After the loop's body comes a
-// new statement or the end of the enclosing block instead.
-fn fastc_continues_loop_header(s &scanner.Scanner) bool {
+// fastc_loop_body_start returns the offset of the `{` that opens the body of a `for a; b; c {` loop, or -1
+// when there is none. `s` has just scanned the `for`. Of the groups in braces outside other brackets, as
+// in `i = next(i) or { break } {`, the body is the last one before the next statement. That one comes
+// after the third `;`, or, when it starts with a name or a keyword, on the line where the body ends. A
+// line break before a token that continues the expression, as in `z < foo\n.num`, is no `;`, though the
+// scanner returns one. A `+` or `-` is such a token after a line break, and a sign after a written `;`.
+fn fastc_loop_body_start(s &scanner.Scanner) int {
 	mut look := *s
-	tok := look.scan()
-	return tok.is_infix()
-		|| tok in [.dot, .lpar, .lcbr, .lsbr, .rpar, .rsbr, .comma, .key_else, .key_as, .key_or]
+	mut semicolons := 0
+	mut body_start := -1
+	mut tok := look.scan()
+	for tok != .eof {
+		if tok == .lpar {
+			tok = fastc_skip_balanced(mut look, tok, .lpar, .rpar)
+			continue
+		}
+		if tok == .lsbr {
+			tok = fastc_skip_balanced(mut look, tok, .lsbr, .rsbr)
+			continue
+		}
+		if tok == .lcbr {
+			body_start = look.pos
+			tok = fastc_skip_balanced(mut look, tok, .lcbr, .rcbr)
+			if (tok == .name || tok.is_keyword()) && tok != .key_else
+				&& !fastc_token_continues_expression(tok) {
+				// A statement on the line where the body ends.
+				break
+			}
+			continue
+		}
+		is_written := look.pos < look.src.len && look.src[look.pos] == `;`
+		next := look.scan()
+		if tok == .semicolon && !fastc_token_continues_expression(next)
+			&& (is_written || next !in [.plus, .minus]) {
+			if semicolons == 2 {
+				break
+			}
+			semicolons++
+		}
+		tok = next
+	}
+	return body_start
 }
 
 // fastc_loop_header_local returns the last name a `for` header declares with `:=`, or '' when it
@@ -2240,34 +2250,36 @@ fn fastc_loop_header_local(s &scanner.Scanner) string {
 	return ''
 }
 
-// fastc_range_loop_local returns the variable of a `for z in 0 .. 2 {` or `for z in 0 .. n {` header
-// and its type, or a type of 0 for any other header and for an `n` of unknown type. As in V, `z` has
-// the type of `n`. `s` has just scanned the `for`.
-fn fastc_range_loop_local(s &scanner.Scanner, var_types map[string]u32, var_ambiguous map[string]bool) (string, u32) {
+// fastc_range_loop_local returns the variable of a `for z in 0 .. 2 {` or `for z in 0 .. n {` header, its
+// type and the offset of the `{`. The type is 0 for any other header and for an `n` of unknown type. As in
+// V, `z` has the type of `n`. A range ends in an integer, so a local `n` recorded with another type than int
+// was misread, as in `n := 'abc'.len`, and is unknown. `s` has just scanned the `for`.
+fn fastc_range_loop_local(s &scanner.Scanner, var_types map[string]u32, var_ambiguous map[string]bool, parameters map[string]bool) (string, u32, int) {
 	mut look := *s
 	if look.scan() != .name {
-		return '', u32(0)
+		return '', u32(0), -1
 	}
 	name := look.lit
 	if look.scan() != .key_in {
-		return '', u32(0)
+		return '', u32(0), -1
 	}
 	start := look.scan()
 	if fastc_infer_literal_type(start, look.lit) != flat.source_type_int || look.scan() != .dotdot {
-		return '', u32(0)
+		return '', u32(0), -1
 	}
 	end := look.scan()
 	end_lit := look.lit
 	if look.scan() != .lcbr {
-		return '', u32(0)
+		return '', u32(0), -1
 	}
 	if fastc_infer_literal_type(end, end_lit) == flat.source_type_int {
-		return name, flat.source_type_int
+		return name, flat.source_type_int, look.pos
 	}
-	if end_lit !in var_ambiguous {
-		return name, var_types[end_lit]
+	end_type := var_types[end_lit]
+	if end_lit !in var_ambiguous && (end_type == flat.source_type_int || end_lit in parameters) {
+		return name, end_type, look.pos
 	}
-	return '', u32(0)
+	return '', u32(0), -1
 }
 
 // FastcGenericCallScan is what fastc_scan_generic_calls records for one file.
