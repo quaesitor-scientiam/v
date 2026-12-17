@@ -234,3 +234,19 @@ fn test_fastc_arm64_if_condition_positions_after_monomorphization() {
 		}
 	}
 }
+
+fn test_fastc_arm64_refuses_a_generic_call_left_to_the_c_parser() {
+	$if arm64 ? {
+		root := os.join_path(os.vtmp_dir(), 'fastc_arm64_untyped_call_${os.getpid()}')
+		os.mkdir_all(root)!
+		defer { os.rmdir_all(root) or {} }
+		mut prefs := pref.new_preferences()
+		prefs.backend = 'fastc'
+		prefs.user_defines = ['arm64']
+		prefs.building_v = true
+		os.write_file(os.join_path(root, 'main.v'), 'module main\n\nfn keep[A, B](a A, b B) B {\n\treturn b\n}\n\nfn same[A, B](a A, b B) B {\n\treturn b\n}\n\nfn num() int {\n\treturn 4\n}\n\nfn main() {\n\tz := num()\n\tprintln(keep(z, 7))\n\tprintln(same(z, 7))\n}\n')!
+		mut message := ''
+		generate_arm64_files([root], prefs, os.join_path(root, 'program')) or { message = err.msg() }
+		assert message.contains('fastc cannot infer generic type arguments for `keep`'), message
+	}
+}

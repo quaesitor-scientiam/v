@@ -234,7 +234,11 @@ pub fn generate_arm64_files(paths []string, prefs &pref.Preferences, output stri
 	timer.mark('arm64.resolve')
 	fast_arm64_validate_output_source_paths(output, input_sources)!
 	timer.mark('arm64.validate')
-	mut sources := fastc_monomorphize_sources(input_sources, prefs)!
+	mut sources, left_call := fastc_monomorphize_sources(input_sources, prefs, [])!
+	if left_call != '' {
+		// This parser does not type generic calls.
+		return error(left_call)
+	}
 	timer.mark('arm64.monomorphize')
 	mut declared_types := map[u32]bool{}
 	mut declared_kinds := map[u32]FastcDeclaredTypeKind{}

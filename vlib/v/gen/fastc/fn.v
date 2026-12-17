@@ -23,9 +23,11 @@ fn (mut g Parser) run() !string {
 // drain_pending_mono generates every on-demand generic instance queued during the main
 // parse (and any nested instances their own bodies queue via the `$for` unroll), appending
 // each one's C to `g.out` / `g.protos` by re-parsing it as an ordinary function or method.
+// `request_struct_copies` says what becomes of an instance that names a generic struct without a copy.
 fn (mut g Parser) drain_pending_mono() ! {
 	g.in_generic_instance = true
-	for g.pending_mono.len > 0 {
+	// The output of a run that needs more copies is dropped.
+	for g.pending_mono.len > 0 && g.copy_requests.len < fastc_struct_copy_max_requests {
 		req := g.pending_mono[0]
 		g.pending_mono = g.pending_mono[1..].clone()
 		src := g.generic_method_sources[req.source_key] or { continue }
@@ -33,7 +35,9 @@ fn (mut g Parser) drain_pending_mono() ! {
 		if instance.source == '' {
 			continue
 		}
-		instance = g.erase_mono_generic_type_arguments(instance, src)
+		erased := g.erase_mono_generic_type_arguments(instance, src)
+		g.request_struct_copies(src, instance.source, erased.source)!
+		instance = erased
 		if fastc_is_json2_voidptr_element_check(req, src) {
 			if body_open := instance.source.index('{') {
 				instance = fastc_apply_mapped_source_edits(instance, [FastcSourceEdit{

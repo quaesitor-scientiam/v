@@ -19,6 +19,19 @@ import v.token
 
 const fastc_struct_mono_max_rounds = 24
 
+// A generic function that calls itself with a larger type has no end of instances. The instances of one
+// function that can be inside each other and the length of their types are limited, so that such a program
+// is refused.
+const fastc_struct_mono_max_depth = 50
+
+const fastc_struct_mono_max_type_len = 10_000
+
+// The copies that one run adds can let the parser type further calls, which need a run of their own.
+const fastc_struct_copy_max_runs = 10
+
+// A file that asks for this many copies stops there: the next run goes on from them, or finds no end.
+const fastc_struct_copy_max_requests = 100
+
 const fastc_struct_mono_declaration_keywords = ['struct ', 'union ', 'enum ', 'interface ', 'type ',
 	'fn ']
 
@@ -81,6 +94,20 @@ struct FastcTypeText {
 	ok        bool
 }
 
+// FastcStructCopyRequest is an instance of a generic function, typed by the parser, that names a generic
+// struct without a copy.
+struct FastcStructCopyRequest {
+	name        string // of the function
+	instance    string
+	module_name string
+	imports     map[string]string
+}
+
+// key tells apart instances of the same text in two modules.
+fn (request &FastcStructCopyRequest) key() string {
+	return '${request.module_name}.${request.instance}'
+}
+
 struct FastcStructMono {
 	prefs &pref.Preferences = unsafe { nil }
 mut:
@@ -105,6 +132,10 @@ mut:
 	// generic_files are the sources that declare generics, generic methods or functions; only
 	// their offsets need refreshing after an edit.
 	generic_files map[int]bool
+	// call_depths counts, for each function, its instances around the text being scanned. endless_call is
+	// the function that passed a limit: nothing more is scanned then.
+	call_depths  map[string]int
+	endless_call string
 }
 
 fn fastc_struct_mono_module(module_name string) string {
@@ -121,11 +152,38 @@ fn fastc_struct_mono_eligible(sources []FastcSourceFile, source_file FastcSource
 	if fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
 		return true
 	}
-	return !source_file.path.starts_with(os.join_path_single(prefs.vroot, 'vlib') + os.path_separator)
+	return !fastc_is_vlib_path(source_file.path, prefs)
 }
 
-// fastc_monomorphize_generic_structs runs the whole-program generic struct specialization.
-fn fastc_monomorphize_generic_structs(sources []FastcSourceFile, prefs &pref.Preferences) ![]FastcSourceFile {
+// fastc_is_vlib_path reports whether the file `path` belongs to V's own library.
+fn fastc_is_vlib_path(path string, prefs &pref.Preferences) bool {
+	return path.starts_with(os.join_path_single(prefs.vroot, 'vlib') + os.path_separator)
+}
+
+fn fastc_endless_instances_error(name string) IError {
+	return error('fastc cannot instantiate `${name}`: its generic calls are nested too deeply')
+}
+
+// fastc_generic_type_keys returns the keys of the generic structs and sum types that `sources` declare.
+fn fastc_generic_type_keys(sources []FastcSourceFile, prefs &pref.Preferences) map[u32]bool {
+	mut m := FastcStructMono{
+		prefs:    unsafe { prefs }
+		sources:  sources
+		eligible: []bool{len: sources.len}
+	}
+	for i, source_file in sources {
+		m.index_file(i, source_file)
+	}
+	mut keys := map[u32]bool{}
+	for _, generic in m.generics {
+		keys[flat.source_type_id(fastc_type_key(generic.module_name, generic.name))] = true
+	}
+	return keys
+}
+
+// fastc_monomorphize_generic_structs runs the whole-program generic struct specialization. It also makes
+// the copies that the instances in `requests` name.
+fn fastc_monomorphize_generic_structs(sources []FastcSourceFile, prefs &pref.Preferences, requests []FastcStructCopyRequest) ![]FastcSourceFile {
 	mut m := FastcStructMono{
 		prefs:   unsafe { prefs }
 		sources: sources.clone()
@@ -172,6 +230,12 @@ fn fastc_monomorphize_generic_structs(sources []FastcSourceFile, prefs &pref.Pre
 			dirty << i
 		}
 	}
+	for request in requests {
+		m.scan_text('', request.instance, FastcStructMonoFile{
+			module_name: fastc_struct_mono_module(request.module_name)
+			imports:     request.imports
+		}, 0)
+	}
 	for _ in 0 .. fastc_struct_mono_max_rounds {
 		mut edits := map[int][]FastcSourceEdit{}
 		for i in dirty {
@@ -216,6 +280,9 @@ fn fastc_monomorphize_generic_structs(sources []FastcSourceFile, prefs &pref.Pre
 				dirty << i
 			}
 		}
+	}
+	if m.endless_call != '' {
+		return fastc_endless_instances_error(m.endless_call.all_after_last('.'))
 	}
 	timer.mark('monomorphize.structs.rounds')
 	m.remove_instantiated_generics()
@@ -1541,12 +1608,21 @@ fn (mut m FastcStructMono) discover_function_call(mut call scanner.Scanner, fn_k
 
 // discover_function scans one explicit instantiation of a generic function for the generic
 // struct instances it needs. The substituted text is only scanned, not emitted.
+// An instance past one of the limits is not scanned, and sets `endless_call`.
 fn (mut m FastcStructMono) discover_function(fn_key string, generic_fn FastcStructGenericFn, arguments []FastcTypeText) {
 	key := '${fn_key}|${arguments.map(it.canonical).join(',')}'
-	if key in m.function_instances {
+	if m.endless_call != '' || key in m.function_instances {
+		return
+	}
+	if m.call_depths[fn_key] == fastc_struct_mono_max_depth || key.len > fastc_struct_mono_max_type_len {
+		m.endless_call = fn_key
 		return
 	}
 	m.function_instances[key] = true
+	m.call_depths[fn_key]++
+	defer {
+		m.call_depths[fn_key]--
+	}
 	source_file := m.sources[generic_fn.source_index]
 	mut edits := []FastcSourceEdit{}
 	edits << FastcSourceEdit{

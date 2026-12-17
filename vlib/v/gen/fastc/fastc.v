@@ -1870,6 +1870,8 @@ mut:
 	in_mono_drain bool
 	// True in the body of such an instance, unlike `in_mono_drain` not in a closure elsewhere.
 	in_generic_instance    bool
+	copy_requests          []FastcStructCopyRequest
+	read_copy_requests     map[string]bool
 	in_generic_placeholder bool
 }
 
@@ -2133,6 +2135,8 @@ struct FastcFileGenContext {
 	// The generic instances that runtime constant initializers call, by the path of the
 	// file declaring the generic: that file's parser generates them.
 	constant_mono_requests map[string][]FastcMonoRequest
+	// The keys of the copy requests that the struct pass of this run has read.
+	read_copy_requests map[string]bool
 }
 
 // FastcFileGenOutput is one source file's generation result. The sequential
@@ -2193,6 +2197,8 @@ mut:
 	preinclude_lines  []string
 	failed            bool
 	error_message     string
+	// The instances of this file that name a generic struct without a copy.
+	copy_requests []FastcStructCopyRequest
 }
 
 // fastc_constant_mono_requests_by_path groups the generic instances that constant
@@ -2264,6 +2270,7 @@ fn fastc_generate_single_file(ctx &FastcFileGenContext, source_file FastcSourceF
 		generic_method_sources:        ctx.generic_method_sources
 		generic_method_names:          ctx.generic_method_names
 		module_aliases:                ctx.module_aliases
+		read_copy_requests:            ctx.read_copy_requests
 		generated_mono:                map[string]bool{}
 		mono_functions:                map[string]FastcFunctionSignature{}
 		mono_definitions:              map[string]string{}
@@ -2325,6 +2332,7 @@ fn fastc_generate_single_file(ctx &FastcFileGenContext, source_file FastcSourceF
 		return FastcFileGenOutput{
 			failed:        true
 			error_message: err.msg()
+			copy_requests: gen.copy_requests
 		}
 	}
 	if gen.s.diagnostics.len > 0 {
@@ -2368,6 +2376,7 @@ fn fastc_generate_single_file(ctx &FastcFileGenContext, source_file FastcSourceF
 		spawn_typedefs:    gen.spawn_typedefs
 		spawn_helpers:     gen.spawn_helpers
 		mono_definitions:  gen.mono_definitions
+		copy_requests:     gen.copy_requests
 		c_flags:           gen.c_flags
 		preinclude_lines:  gen.preinclude_lines
 	}
@@ -2386,7 +2395,24 @@ fn generate_source_files(input_sources []FastcSourceFile, module_aliases map[str
 // generate_source_pieces emits the program as C pieces in output order; the
 // per-file bodies are referenced, not copied, so the multi-megabyte output is
 // never assembled into one buffer here.
+// While the parser asks for copies of generic structs, the program is generated again with them, a limited
+// number of times.
 fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[string]string, input_prefs &pref.Preferences, native_aliases []string, mut units FastcUnitLayout, mut native_symbols []string, mut native_declarations map[string]string) !([]string, bool, []string) {
+	mut requests := []FastcStructCopyRequest{}
+	for _ in 0 .. fastc_struct_copy_max_runs {
+		mut missing := []FastcStructCopyRequest{}
+		pieces, uses_threads, c_flags := generate_source_pieces_once(input_sources, module_aliases, input_prefs, native_aliases, requests, mut missing, mut units, mut native_symbols, mut native_declarations)!
+		if missing.len == 0 {
+			return pieces, uses_threads, c_flags
+		}
+		requests << missing
+	}
+	return fastc_endless_instances_error(requests.last().name)
+}
+
+// generate_source_pieces_once generates the program with the struct copies that `requests` name. Where the
+// parser finds an instance that needs other copies, it adds it to `missing` and returns no pieces.
+fn generate_source_pieces_once(input_sources []FastcSourceFile, module_aliases map[string]string, input_prefs &pref.Preferences, native_aliases []string, requests []FastcStructCopyRequest, mut missing []FastcStructCopyRequest, mut units FastcUnitLayout, mut native_symbols []string, mut native_declarations map[string]string) !([]string, bool, []string) {
 	scoped_prefs := fastc_target_runtime_preferences(input_prefs)
 	prefs := &scoped_prefs
 	// The `int` C spelling is fixed before any source is generated, so the
@@ -2402,7 +2428,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// program has no generic function definitions (so the self-host is untouched).
 	mut timer := fastc_new_phase_timer()
 	qualified_sources := fastc_sources_with_self_module_qualifiers(input_sources, prefs)!
-	mut sources := fastc_monomorphize_sources(qualified_sources, prefs)!
+	mut sources, left_call := fastc_monomorphize_sources(qualified_sources, prefs, requests)!
 	timer.mark('monomorphize')
 	mut declared_types := map[u32]bool{}
 	mut declared_kinds := map[u32]FastcDeclaredTypeKind{}
@@ -2418,7 +2444,9 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut constant_spans := map[string][]int{}
 	mut global_sources := map[string]FastcDeclarationSource{}
 	mut generic_method_sources := fastc_collect_generic_and_declaration_indexes(mut sources, prefs, mut declared_types, mut declared_kinds, mut enum_flags, mut params_structs, mut type_source_paths, mut type_sources, mut constants, mut public_constants, mut constant_sources, mut constant_spans, mut global_sources, mut globals, mut public_globals)!
-	fastc_mark_entry_generics(mut generic_method_sources, sources, prefs)
+	if left_call != '' {
+		fastc_mark_generics(mut generic_method_sources, sources, prefs)
+	}
 	timer.mark('declaration_indexes')
 	// builtin declares IError as `pub struct C.IError`, which the index does not record, so
 	// signatures such as `fn f() IError` in selfhost sources would be undeclared. The arm64 path
@@ -2746,7 +2774,12 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	} else {
 		map[string]int{}
 	}
+	mut read_copy_requests := map[string]bool{}
+	for request in requests {
+		read_copy_requests[request.key()] = true
+	}
 	ctx := FastcFileGenContext{
+		read_copy_requests:        read_copy_requests
 		prefs:                     unsafe { prefs }
 		function_ids:              function_ids
 		prune_unreachable:         prune_unreachable
@@ -2811,6 +2844,14 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut outputs := generation.outputs.clone()
 	fastc_deduplicate_fragment_prototypes(mut outputs, generation_sources)
 	timer.mark('file_outputs')
+	for output in outputs {
+		missing << output.copy_requests
+	}
+	if missing.len > 0 {
+		// The worker reads the tables of this run.
+		fastc_wait_interface_dispatches(mut pending_interface_dispatches)
+		return []string{}, false, []string{}
+	}
 
 	for output_index, output in outputs {
 		if output.failed {

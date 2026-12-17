@@ -47,8 +47,12 @@ struct FastcGenericMethodSource {
 	type_param_parameter_index int
 	source                     string
 	params_source              string
-	// Whether the call scan reads this function's calls: those it cannot type are typed here.
-	in_entry_module bool
+	// Whether this function is no part of V's library, or one of the program's own module, in a program
+	// where the call scan left a call for the parser to type. A call of it that the parser cannot type
+	// either is refused.
+	needs_types bool
+	// In such a program, a generic type that the function names without type arguments, as in `Box{v: a}`.
+	lone_type string
 }
 
 // fastc_collect_generic_method_source_chunk indexes the generic methods and free
@@ -114,18 +118,47 @@ fn fastc_collect_generic_methods_in_file(source_file FastcSourceFile, prefs &pre
 	}
 }
 
-// fastc_mark_entry_generics marks the generic functions whose calls the call scan reads, those of
-// the program's own module.
-fn fastc_mark_entry_generics(mut generics map[string]FastcGenericMethodSource, sources []FastcSourceFile, prefs &pref.Preferences) {
+// fastc_mark_generics marks the generic functions whose calls need types, and those that name a generic
+// type without type arguments.
+fn fastc_mark_generics(mut generics map[string]FastcGenericMethodSource, sources []FastcSourceFile, prefs &pref.Preferences) {
+	generic_types := fastc_generic_type_keys(sources, prefs)
 	for key in generics.keys() {
 		generic := generics[key] or { continue }
-		if fastc_is_entry_module(sources, generic.module_name, prefs) {
-			generics[key] = FastcGenericMethodSource{
-				...generic
-				in_entry_module: true
-			}
+		generics[key] = FastcGenericMethodSource{
+			...generic
+			needs_types: !fastc_is_vlib_path(generic.path, prefs) || fastc_is_entry_module(sources, generic.module_name, prefs)
+			lone_type:   fastc_lone_generic_type(generic, generic_types, prefs)
 		}
 	}
+}
+
+// fastc_lone_generic_type returns the first of `generic_types` that `generic` names without type
+// arguments, or ''.
+fn fastc_lone_generic_type(generic FastcGenericMethodSource, generic_types map[u32]bool, prefs &pref.Preferences) string {
+	mut s := scanner.new_scanner(prefs, .normal)
+	s.init(token.File.unindexed(generic.path, generic.source.len), generic.source)
+	mut tok := s.scan()
+	for tok != .eof {
+		if tok != .name {
+			tok = s.scan()
+			continue
+		}
+		mut name := s.lit
+		mut key := fastc_resolve_declared_type_key(generic.module_name, name, generic.imports, generic_types) or { u32(0) }
+		tok = s.scan()
+		if tok == .dot {
+			module_name := generic.imports[name]
+			tok = s.scan()
+			name = s.lit
+			key = flat.source_type_existing_id(fastc_type_key(module_name, name)) or { u32(0) }
+			tok = s.scan()
+		}
+		// A static method of the type, as in `Box.make(a)`, has its own type arguments.
+		if key in generic_types && tok !in [.lsbr, .dot] {
+			return name
+		}
+	}
+	return ''
 }
 
 // fastc_scan_argument_token returns the next token of a call's arguments, without the `;` that the
@@ -630,13 +663,43 @@ fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?s
 }
 
 // infer_mono_type_arguments infers several type parameters, from one map argument of
-// `argument_type` or each from an argument of its own.
+// `argument_type` or each from an argument of its own. A function of V's library is only typed the first way,
+// unless it has `needs_types`.
 fn (g &Parser) infer_mono_type_arguments(source FastcGenericMethodSource, base FastcFunctionSignature, argument_type u32, arguments scanner.Scanner) u32 {
 	concrete := g.infer_mono_map_arguments(source, argument_type)
-	if concrete != 0 || !source.in_entry_module {
+	if concrete != 0 || (!source.needs_types && fastc_is_vlib_path(source.path, g.prefs)) {
 		return concrete
 	}
 	return g.infer_mono_exact_arguments(source, base, arguments)
+}
+
+// request_struct_copies asks for the copies of generic structs that `instance`, an instance of `source`,
+// names: where `erased` differs from it, a copy is missing and the instance could print addresses. It
+// refuses an instance that names a generic struct without type arguments.
+// The struct pass makes no copy for some types, such as `Box[fn (T) T]`. An instance that it has read and
+// that still lacks one stays as it is, or is refused in a program with a call left to the parser.
+fn (mut g Parser) request_struct_copies(source FastcGenericMethodSource, instance string, erased string) ! {
+	if instance == erased && source.lone_type == '' {
+		return
+	}
+	if !source.needs_types && fastc_is_vlib_path(source.path, g.prefs) {
+		// The library keeps its generic types without type arguments.
+		return
+	}
+	if source.lone_type != '' {
+		return error('fastc cannot infer the type arguments of `${source.lone_type}` in `${source.name}`; write them')
+	}
+	request := FastcStructCopyRequest{
+		name:        source.name
+		instance:    instance
+		module_name: source.module_name
+		imports:     source.imports
+	}
+	if request.key() !in g.read_copy_requests {
+		g.copy_requests << request
+	} else if source.needs_types {
+		return error('fastc cannot make the copies of generic structs that `${source.name}` names')
+	}
 }
 
 // infer_mono_exact_arguments infers each of several type parameters from the first argument whose
@@ -710,7 +773,7 @@ fn (g &Parser) check_generic_call_types(tokens []FastcExpressionToken, next toke
 		return
 	}
 	source := g.generic_method_sources[g.generic_function_key(tokens)] or { return }
-	if source.in_entry_module && source.type_param.contains(',') {
+	if source.needs_types && source.type_param.contains(',') {
 		return error('fastc cannot infer generic type arguments for `${source.name}` in ${g.path}; use explicit type arguments')
 	}
 }
@@ -1156,15 +1219,17 @@ fn fastc_is_entry_module(sources []FastcSourceFile, module_name string, prefs &p
 	return false
 }
 
-fn fastc_monomorphize_sources(sources []FastcSourceFile, prefs &pref.Preferences) ![]FastcSourceFile {
+// fastc_monomorphize_sources also returns the error for a call that it leaves for the parser to type,
+// or ''.
+fn fastc_monomorphize_sources(sources []FastcSourceFile, prefs &pref.Preferences, requests []FastcStructCopyRequest) !([]FastcSourceFile, string) {
 	mut timer := fastc_new_phase_timer()
 	lowered := fastc_lower_generic_static_methods(sources, prefs)
 	timer.mark('monomorphize.static_methods')
-	after_functions := fastc_monomorphize_functions(lowered, prefs)!
+	after_functions, left_call := fastc_monomorphize_functions(lowered, prefs)!
 	timer.mark('monomorphize.functions')
-	result := fastc_monomorphize_generic_structs(after_functions, prefs)!
+	result := fastc_monomorphize_generic_structs(after_functions, prefs, requests)!
 	timer.mark('monomorphize.structs')
-	return result
+	return result, left_call
 }
 
 // fastc_monomorphize_functions repeatedly applies one monomorphization pass until
@@ -1174,21 +1239,26 @@ fn fastc_monomorphize_sources(sources []FastcSourceFile, prefs &pref.Preferences
 // (`outer_mono_int`'s `inner(x)` with `x int`), so it is discovered on the next pass.
 // Each pass blanks the generics it resolves, so the loop terminates in at most the
 // nesting depth of instantiations; the cap is a safety backstop.
-fn fastc_monomorphize_functions(sources []FastcSourceFile, prefs &pref.Preferences) ![]FastcSourceFile {
+// It also returns the error for a call that is left for the parser to type, or ''.
+fn fastc_monomorphize_functions(sources []FastcSourceFile, prefs &pref.Preferences) !([]FastcSourceFile, string) {
 	mut current := sources.clone()
+	mut left_call := ''
 	for _ in 0 .. 24 {
-		next, changed := fastc_monomorphize_functions_once(current, prefs)!
+		// A call that is left stays in the sources, so the last round knows of it.
+		next, changed, left := fastc_monomorphize_functions_once(current, prefs)!
+		left_call = left
 		if !changed {
-			return next
+			return next, left_call
 		}
 		current = next.clone()
 	}
-	return current
+	return current, left_call
 }
 
 // fastc_monomorphize_functions_once rewrites `sources` for one round, returning the
-// new sources and whether any generic was monomorphized (so the caller can iterate).
-fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Preferences) !([]FastcSourceFile, bool) {
+// new sources, whether any generic was monomorphized (so the caller can iterate), and
+// the error for a call that is left for the parser to type, or ''.
+fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Preferences) !([]FastcSourceFile, bool, string) {
 	mut entry_indexes := []int{}
 	for i, source_file in sources {
 		if fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
@@ -1200,7 +1270,7 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 		generics << file_generics
 	}
 	if generics.len == 0 {
-		return sources, false
+		return sources, false, ''
 	}
 	// Index generics by name, dropping any duplicated (ambiguous) name.
 	mut seen_once := map[string]bool{}
@@ -1226,7 +1296,7 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 		by_name[generic.name] = generic
 	}
 	if by_name.len == 0 {
-		return sources, false
+		return sources, false, ''
 	}
 	// Collect call sites and the concrete type each resolves to.
 	mut calls := []FastcGenericCall{}
@@ -1234,11 +1304,15 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 	mut pairs := []FastcConcretePair{}
 	mut seen_pair := map[string]bool{}
 	mut has_concrete := map[string]bool{}
+	mut left_call := ''
 	// Files are scanned apart and merged in source order, as one in-order scan would
 	// record them.
 	for scan in fastc_scan_generic_calls_of_files(sources, prefs, entry_indexes, by_name) {
 		if scan.error_message != '' {
 			return error(scan.error_message)
+		}
+		if left_call == '' {
+			left_call = scan.left_call
 		}
 		calls << scan.calls
 		for name, _ in scan.unresolvable {
@@ -1260,7 +1334,7 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 		active[name] = true
 	}
 	if active.len == 0 {
-		return sources, false
+		return sources, false, left_call
 	}
 	// Build a flat edit list: blank each active generic definition, append its
 	// concrete copies to that source, and rewrite each resolved call site.
@@ -1327,7 +1401,7 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 		}
 		result << rewritten
 	}
-	return result, true
+	return result, true, left_call
 }
 
 // fastc_order_source_edits sorts replacements right-to-left with a self-hostable selection sort.
@@ -1811,8 +1885,9 @@ fn fastc_infer_literal_type(tok token.Token, lit string) u32 {
 // fastc_scan_generic_calls records each call to a known generic and the concrete
 // type it resolves to, or marks the generic unresolvable when a call cannot be
 // resolved at source level (a non-literal implicit argument, a bare function
-// reference, or a malformed explicit type argument).
-fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences, source_index int, by_name map[string]FastcGenericFn, mut calls []FastcGenericCall, mut unresolvable map[string]bool, mut pairs []FastcConcretePair, mut seen_pair map[string]bool, mut has_concrete map[string]bool) ! {
+// reference, or a malformed explicit type argument). It returns the error
+// for the first call that it left for the parser to type, or ''.
+fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences, source_index int, by_name map[string]FastcGenericFn, mut calls []FastcGenericCall, mut unresolvable map[string]bool, mut pairs []FastcConcretePair, mut seen_pair map[string]bool, mut has_concrete map[string]bool) !string {
 	file := token.File.unindexed(path, source.len)
 	mut s := scanner.new_scanner(prefs, .normal)
 	s.init(file, source)
@@ -1856,6 +1931,7 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 	// Whether the declaration being read is a function. A call elsewhere, in a constant or a
 	// field's default, is not typed by the parser.
 	mut in_function := false
+	mut left_call := ''
 	mut tok := s.scan()
 	for tok != .eof {
 		if tok == .key_fn && brace_depth == 0 {
@@ -2061,8 +2137,14 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 				}
 				// In a directory build the parser types a function's call when only variables are unknown.
 				typed_on_demand := prefs.building_v && in_function && fastc_call_unknowns_are_variables(s, generic.type_param_argument_indexes, argument_types)
-				if !inside_generic && !typed_on_demand {
-					return error('fastc cannot infer generic type arguments for `${name}` in ${path}; use explicit type arguments')
+				if !inside_generic {
+					message := 'fastc cannot infer generic type arguments for `${name}` in ${path}; use explicit type arguments'
+					if !typed_on_demand {
+						return error(message)
+					}
+					if left_call == '' {
+						left_call = message
+					}
 				}
 				unresolvable[name] = true
 				previous = .lpar
@@ -2138,6 +2220,7 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 		previous_lit = ''
 		continue
 	}
+	return left_call
 }
 
 // fastc_collect_params records the single-name-typed parameters of the function
@@ -2436,6 +2519,7 @@ mut:
 	pairs         []FastcConcretePair
 	seen_pair     map[string]bool
 	has_concrete  map[string]bool
+	left_call     string // The error for a call that is left for the parser to type.
 	error_message string
 }
 
@@ -2447,7 +2531,7 @@ fn fastc_scan_generic_calls_of_file(sources []FastcSourceFile, prefs &pref.Prefe
 	mut pairs := []FastcConcretePair{}
 	mut seen_pair := map[string]bool{}
 	mut has_concrete := map[string]bool{}
-	fastc_scan_generic_calls(source_file.source, source_file.path, prefs, index, by_name, mut calls, mut
+	left_call := fastc_scan_generic_calls(source_file.source, source_file.path, prefs, index, by_name, mut calls, mut
 		unresolvable, mut pairs, mut seen_pair, mut has_concrete) or {
 		return FastcGenericCallScan{
 			error_message: err.msg()
@@ -2459,6 +2543,7 @@ fn fastc_scan_generic_calls_of_file(sources []FastcSourceFile, prefs &pref.Prefe
 		pairs:        pairs
 		seen_pair:    seen_pair
 		has_concrete: has_concrete
+		left_call:    left_call
 	}
 }
 

@@ -86,6 +86,10 @@ fn test_fastc_file_output_survives_parser_scope_release() {
 			c_flags:           ['-lnative'.clone()]
 			failed:            true
 			error_message:     'example error'.clone()
+			copy_requests:     [FastcStructCopyRequest{
+				instance: 'fn example_int() {}'.clone()
+				name:     'no copy'.clone()
+			}]
 		}
 		unsafe { prealloc_scope_leave(scope) }
 		published := fastc_clone_file_gen_output(&output)
@@ -120,6 +124,9 @@ fn test_fastc_file_output_survives_parser_scope_release() {
 		}
 		assert !unsafe { prealloc_scope_owns(scope, published.c_flags.data) }
 		assert !unsafe { prealloc_scope_owns(scope, published.c_flags[0].str) }
+		assert !unsafe { prealloc_scope_owns(scope, published.copy_requests.data) }
+		assert !unsafe { prealloc_scope_owns(scope, published.copy_requests[0].instance.str) }
+		assert !unsafe { prealloc_scope_owns(scope, published.copy_requests[0].name.str) }
 		// The next file may overwrite every previous parser allocation.
 		assert unsafe { prealloc_scope_reenter(scope, fastc_file_arena_keep_bytes) }
 		reused := []u8{len: 4096, init: 0xa5}
@@ -138,6 +145,8 @@ fn test_fastc_file_output_survives_parser_scope_release() {
 		assert published.has_main_entry
 		assert published.fixed_array_types.value('FixedArray_int_3') == '[3]int'
 		assert published.composite_types['Array_example']
+		assert published.copy_requests[0].instance == 'fn example_int() {}'
+		assert published.copy_requests[0].name == 'no copy'
 		assert published.spawn_typedefs['thread_example'] == 'typedef void *thread_example;'
 		assert published.spawn_helpers['spawn_example'] == 'void spawn_example(void) {}'
 		assert published.mono_definitions['generic_int'] == 'int generic_int(void) { return 3; }'

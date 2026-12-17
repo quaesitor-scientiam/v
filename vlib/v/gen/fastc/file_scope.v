@@ -82,5 +82,11 @@ fn fastc_clone_file_gen_output(output &FastcFileGenOutput) FastcFileGenOutput {
 		preinclude_lines:  fastc_clone_output_strings(output.preinclude_lines)
 		failed:            output.failed
 		error_message:     output.error_message.clone()
+		// The other fields belong to the program tables, not to the parser.
+		copy_requests:     output.copy_requests.map(FastcStructCopyRequest{
+			...it
+			instance: it.instance.clone()
+			name:     it.name.clone()
+		})
 	}
 }
