@@ -1,0 +1,45 @@
+name: UNC prefix probe
+
+# Throwaway: prints what Windows returns for a device prefix with no root after it.
+on:
+  push:
+    branches: [probe-unc-2022]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Get the probe
+        uses: actions/checkout@v4
+        with:
+          path: probe
+      - name: Get V at the commit that merged vlang/v#34822
+        uses: actions/checkout@v4
+        with:
+          repository: vlang/v
+          ref: f7476405d56bf772d21bbce7a706542e303857db
+          path: v
+      - name: Build V
+        working-directory: v
+        shell: cmd
+        run: makev.bat
+      - name: Windows version
+        shell: cmd
+        run: ver
+      - name: Run the probe
+        working-directory: v
+        shell: cmd
+        run: v.exe run ..\probe\unc_probe.vsh
+      - name: Run the test file itself
+        if: always()
+        working-directory: v
+        shell: cmd
+        run: v.exe test vlib\os\mkdir_device_prefix_windows_test.v
