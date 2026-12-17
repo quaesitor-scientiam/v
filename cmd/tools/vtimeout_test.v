@@ -26,6 +26,16 @@ fn note_break(_ os.Signal) {
 	os.write_file(os.join_path(os.args[2], 'noted'), '') or {}
 }
 
+// wait_for returns once DIR/name is there. The folder goes when the test ends, and this program then too.
+fn wait_for(dir string, name string) {
+	for !os.exists(os.join_path(dir, name)) {
+		if !os.exists(dir) {
+			exit(1)
+		}
+		time.sleep(time.millisecond)
+	}
+}
+
 fn press(dir string) {
 	$if windows {
 		// a process group that is not the console's first one starts with Ctrl-C switched off
@@ -36,9 +46,7 @@ fn press(dir string) {
 		mut p := os.new_process(os.args[4])
 		p.set_args(os.args[5..])
 		p.run()
-		for !os.exists(os.join_path(dir, 'beats')) {
-			time.sleep(5 * time.millisecond)
-		}
+		wait_for(dir, 'beats')
 		C.GenerateConsoleCtrlEvent(os.args[3].u32(), 0)
 		p.wait()
 		os.write_file(os.join_path(dir, 'code'), p.code.str()) or { panic(err) }
@@ -83,16 +91,12 @@ fn main() {
 		return
 	}
 	if role == 'tidy' {
-		for !os.exists(os.join_path(dir, 'noted')) {
-			time.sleep(time.millisecond)
-		}
+		wait_for(dir, 'noted')
 		time.sleep(10 * time.millisecond)
 		os.write_file(os.join_path(dir, 'tidied'), '')!
 		return
 	}
-	for !os.exists(beats) {
-		time.sleep(5 * time.millisecond)
-	}
+	wait_for(dir, 'beats')
 	exit(7)
 }
 "
@@ -249,6 +253,23 @@ fn test_the_limit_with_foreground_ends_the_command_alone() {
 	}
 	assert code == 124
 	assert still_beats(dir), 'the grandchild did not outlive the limit'
+}
+
+// `setsid` makes the command the leader of a process group. That group is not ended with --foreground.
+fn test_the_limit_with_foreground_leaves_the_group_of_the_command_alone() {
+	$if !linux {
+		return
+	}
+	setsid := os.find_abs_path_of_executable('setsid') or {
+		println('skip: setsid not found')
+		return
+	}
+	dir, code := run_into_the_limit('foreground_group', ['--foreground'], [setsid])
+	defer {
+		stop_beats(dir)
+	}
+	assert code == 124
+	assert still_beats(dir), 'the group of the command was ended'
 }
 
 fn test_a_command_that_ignores_sigterm_is_killed() {
@@ -430,6 +451,22 @@ fn test_v_timeout_passes_the_exit_code_on() {
 		res := os.exec([vexe, 'timeout', '60', cmd])
 		assert res.exit_code == code, res.output
 	}
+}
+
+// Behind the limit `--foreground` can be meant for the command. It is refused there without a
+// `--`, and not taken away from the command.
+fn test_foreground_behind_the_limit_is_not_taken_from_the_command() {
+	for args in [['30', tree_exe, '--foreground'], ['30', tree_exe, '--foreground=true'],
+		['30', '--foreground', tree_exe], ['--foreground', '30', tree_exe, '--foreground']] {
+		mut all := [tool_exe]
+		all << args
+		res := os.exec(all)
+		assert res.exit_code == 125, '${args}: ${res.output}'
+		assert res.output.contains('--foreground'), '${args}: ${res.output}'
+	}
+	// here the command, a second `v timeout`, gets it, and complains about its own limit
+	res := os.exec([tool_exe, '30', '--', tool_exe, '--foreground', 'abc', tree_exe])
+	assert res.output.contains('Invalid timeout: abc'), res.output
 }
 
 fn test_the_help_lists_the_options() {

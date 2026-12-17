@@ -58,9 +58,12 @@ fn note_signals() {
 
 // pass_on sends `sig` to the process group of the command. The command must not have been
 // waited for yet: after that its pid can belong to another process.
+// On Unix a command that ignores `sig` goes on, also when this process has ended.
 // On Windows Ctrl-C is switched off in a new process group, so the command gets a Ctrl-Break for
 // it; a Ctrl-Break at the console has reached it already. It gets time to act on that: what still
-// runs when this process ends is killed with the job.
+// runs when this process ends is killed with the job. A Ctrl-Break that was sent to the group of this
+// process only, as an outer `v timeout` does at Ctrl-C, looks the same here but has not reached the
+// command, which then ends without acting on it.
 fn pass_on(p &os.Process, sig i64) {
 	$if windows {
 		if sig != i64(sigbreak) {
@@ -156,7 +159,7 @@ fn main() {
 	fp.arguments_description('timeout_in_seconds CMD [ARGS]')
 	fp.limit_free_args_to_at_least(2)!
 
-	foreground := fp.bool('foreground', 0, false, 'Keep CMD in the foreground: on Unix it can read from the terminal then, on Windows it gets Ctrl-C itself. Only CMD itself is ended then, not what it started.')
+	foreground := fp.bool('foreground', 0, false, 'Keep CMD in the foreground: on Unix it can read from the terminal and change its settings then, on Windows it gets Ctrl-C itself. Only CMD itself is ended then, not what it started. Goes before the timeout.')
 	if fp.bool('help', `h`, false, 'Show this help screen.') {
 		println(fp.usage())
 		exit(0)
@@ -165,6 +168,17 @@ fn main() {
 	args := fp.finalize() or {
 		eprintln('Argument error: ${err}')
 		exit(125) // mimic the exit codes of `timeout` in coreutils
+	}
+	// The parser also takes options from behind the limit. There this one can be meant for CMD, so it is
+	// refused without a `--`, as an option that `v timeout` does not know is.
+	for arg in os.args#[2..] {
+		if arg == '--' {
+			break
+		}
+		if arg == '--foreground' || arg.starts_with('--foreground=') {
+			eprintln('Argument error: `${arg}` goes before the timeout. Put `--` before CMD to pass it to CMD.')
+			exit(125)
+		}
 	}
 
 	ctx := Context{
