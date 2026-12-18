@@ -1,9 +1,9 @@
 name: UNC prefix probe
 
 # Throwaway: prints what Windows returns for a device prefix with no root after it.
+# It sits at the path of an existing workflow only so that it can be started by hand on the fork.
 on:
-  push:
-    branches: [probe-unc-2022]
+  workflow_dispatch:
 
 permissions:
   contents: read
