@@ -62,7 +62,7 @@ fn main() {
 				return
 			}
 			time.sleep(50 * time.millisecond)
-			// on Windows this fails while another program, like a virus scanner, has the file open
+			// on Windows this fails while another program, like a virus scanner, has the file open without sharing it
 			mut f := os.open_append(beats) or { continue }
 			f.write_string('.') or {}
 			f.close()
@@ -474,6 +474,37 @@ fn test_foreground_behind_the_limit_is_not_taken_from_the_command() {
 	}
 }
 
+// On Windows a command that is a file in the current folder is that file, also when PATH has another
+// one of that name. On Unix a name without a slash is looked up in PATH, as a shell does. Here the one
+// in the folder is the tree program, which ends with 0; the one in PATH is `v timeout`, which refuses
+// the arguments with 125.
+fn test_a_command_in_the_current_folder_and_in_path() {
+	here := new_run_dir('here')
+	in_path := new_run_dir('in_path')
+	os.cp(tree_exe, os.join_path(here, 'probe.exe'))!
+	os.cp(tool_exe, os.join_path(in_path, 'probe.exe'))!
+	os.write_file(os.join_path(here, 'stop'), '')!
+	mut env := os.environ()
+	mut key := 'PATH'
+	for name, _ in env {
+		if name.to_upper() == 'PATH' {
+			key = name // on Windows the name can be `Path`
+		}
+	}
+	env[key] = in_path + os.path_delimiter + os.getenv('PATH')
+	mut p := os.new_process(tool_exe)
+	p.set_args(['30', 'probe.exe', 'beat', here])
+	p.set_work_folder(here)
+	p.set_environment(env)
+	p.run()
+	p.wait()
+	$if windows {
+		assert p.code == 0, 'the command was looked up in PATH'
+	} $else {
+		assert p.code == 125, 'the command was not looked up in PATH'
+	}
+}
+
 fn test_the_help_lists_the_options() {
 	res := os.exec([vexe, 'timeout', '--help'])
 	assert res.exit_code == 0, res.output
@@ -668,4 +699,42 @@ fn test_a_command_in_the_foreground_reads_from_the_terminal() {
 	p.close()
 	assert p.code == 0, output
 	assert output.contains('got-abc'), output
+}
+
+// Ctrl-Z stops the job of a shell. Without --foreground the command is in a process group of its
+// own, which the key does not reach: `v timeout` stops it, and continues it when the job goes on,
+// each time.
+fn test_ctrl_z_stops_the_command_too() {
+	$if !linux {
+		return
+	}
+	script := os.find_abs_path_of_executable('script') or {
+		println('skip: script not found')
+		return
+	}
+	for flags in ['', '--foreground'] {
+		dir := new_run_dir('ctrl_z${flags}')
+		defer {
+			stop_beats(dir)
+		}
+		job := os.join_path(dir, 'job.sh')
+		os.write_file(job, 'set -m\n"${tool_exe}" ${flags} 60 "${tree_exe}" start "${dir}"\necho stopped=\$?\nsleep 3\nfg\necho stopped=\$?\nsleep 3\nfg\necho code=\$?\n')!
+		mut p := os.new_process(script)
+		p.set_args(['-qec', 'bash ${os.quoted_path(job)}', '/dev/null'])
+		p.set_redirect_stdio_merged()
+		p.run()
+		assert wait_for_beats(dir), flags
+		for round in 1 .. 3 {
+			p.stdin_write('\x1a') // Ctrl-Z at the terminal
+			assert !still_beats(dir), '${flags} ${round}: the command went on after Ctrl-Z'
+			time.sleep(2500 * time.millisecond)
+			assert still_beats(dir), '${flags} ${round}: the command was not continued with the job'
+		}
+		stop_beats(dir)
+		output := p.stdout_slurp()
+		p.wait()
+		p.close()
+		assert output.count('stopped=148') == 2, '${flags}: ${output}'
+		assert output.contains('code=0'), '${flags}: ${output}'
+	}
 }

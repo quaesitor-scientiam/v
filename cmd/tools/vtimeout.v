@@ -4,6 +4,9 @@ import flag
 import strconv
 import sync.stdatomic
 
+// for SIGTSTP and SIGCONT, which differ between Unix systems
+#include <signal.h>
+
 struct Context {
 mut:
 	timeout  f64
@@ -17,6 +20,9 @@ const term_pause = 50 * time.millisecond
 
 // received_signal is the signal that note_signal was called with, or 0.
 const received_signal = stdatomic.new_atomic(i64(0))
+
+// stop_requested is 1 when note_stop was called, else 0.
+const stop_requested = stdatomic.new_atomic(i64(0))
 
 // tool_pid is the pid of `v timeout` itself.
 const tool_pid = os.getpid()
@@ -43,16 +49,31 @@ fn note_signal(sig os.Signal) {
 	received_signal.store(i64(sig))
 }
 
-// note_signals keeps the signals that would end this process for the main loop. A signal that
-// is ignored already, as SIGHUP is under `nohup`, stays ignored, here and in the command.
-// On Windows those are Ctrl-C and Ctrl-Break.
+// note_stop notes a SIGTSTP for the main loop. It does nothing else: a forked child that still has
+// this handler must go on to execute the command.
+fn note_stop(_ os.Signal) {
+	stop_requested.store(1)
+}
+
+// note_signals keeps the signals that would end this process for the main loop, and on Unix
+// SIGTSTP. On Windows those are Ctrl-C and Ctrl-Break.
 fn note_signals() {
 	signals := $if windows { [os.Signal.int, sigbreak] } $else { [os.Signal.hup, .int, .quit, .term] }
 	for sig in signals {
-		previous := os.signal_opt(sig, note_signal) or { continue }
-		if voidptr(previous) == voidptr(1) { // SIG_IGN
-			os.signal_opt(sig, previous) or {}
-		}
+		catch(sig, note_signal)
+	}
+	$if !windows {
+		// unsafe: the system's own number; os.Signal.tstp is 20 everywhere but on macOS
+		catch(unsafe { os.Signal(C.SIGTSTP) }, note_stop)
+	}
+}
+
+// catch has `handler` called for `sig`. A signal that is ignored already, as SIGHUP is under
+// `nohup`, stays ignored, here and in the command.
+fn catch(sig os.Signal, handler os.SignalHandler) {
+	previous := os.signal_opt(sig, handler) or { return }
+	if voidptr(previous) == voidptr(1) { // SIG_IGN
+		os.signal_opt(sig, previous) or {}
 	}
 }
 
@@ -71,10 +92,31 @@ fn pass_on(p &os.Process, sig i64) {
 		}
 		time.sleep(term_pause)
 	} $else {
-		// The group is not there yet when the command has only just been forked.
+		signal_group(p, int(sig))
+	}
+}
+
+// signal_group sends `sig` to the process group of the command, or to the command when the group is
+// not there yet: the command has only just been forked then.
+fn signal_group(p &os.Process, sig int) {
+	$if !windows {
 		if C.kill(-p.pid, sig) != 0 {
 			C.kill(p.pid, sig)
 		}
+	}
+}
+
+// stop_with stops the process group of the command and then this process, as Ctrl-Z stops a job,
+// and continues the group when this process is continued. The command must not have been waited
+// for yet.
+fn stop_with(p &os.Process) {
+	$if !windows {
+		signal_group(p, C.SIGTSTP)
+		// unsafe: the system's own number, as in note_signals, and SIG_DFL
+		os.signal_opt(unsafe { os.Signal(C.SIGTSTP) }, unsafe { os.SignalHandler(voidptr(0)) }) or {} // SIG_DFL
+		C.kill(os.getpid(), C.SIGTSTP)
+		catch(unsafe { os.Signal(C.SIGTSTP) }, note_stop)
+		signal_group(p, C.SIGCONT)
 	}
 }
 
@@ -222,6 +264,10 @@ fn main() {
 		if sig != 0 {
 			pass_on(p, sig)
 			end_by_signal(sig)
+		}
+		if stop_requested.load() != 0 {
+			stop_requested.store(0)
+			stop_with(p)
 		}
 		if i64(started.elapsed()) >= limit {
 			end_command(mut p)
