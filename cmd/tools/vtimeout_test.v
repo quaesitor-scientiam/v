@@ -38,7 +38,7 @@ fn wait_for(dir string, name string) {
 
 fn press(dir string) {
 	$if windows {
-		// a process group that is not the console's first one starts with Ctrl-C switched off
+		// under `v test` this process starts with Ctrl-C switched off
 		C.SetConsoleCtrlHandler(unsafe { nil }, 0)
 		for sig in [2, 21] { // SIGINT, SIGBREAK
 			os.signal_opt(unsafe { os.Signal(sig) }, fn (_ os.Signal) {}) or { panic(err) }
@@ -464,9 +464,14 @@ fn test_foreground_behind_the_limit_is_not_taken_from_the_command() {
 		assert res.exit_code == 125, '${args}: ${res.output}'
 		assert res.output.contains('--foreground'), '${args}: ${res.output}'
 	}
-	// here the command, a second `v timeout`, gets it, and complains about its own limit
-	res := os.exec([tool_exe, '30', '--', tool_exe, '--foreground', 'abc', tree_exe])
-	assert res.output.contains('Invalid timeout: abc'), res.output
+	// behind a `--` the command, a second `v timeout`, gets it, and complains about its own limit
+	for before in [['30', '--'], ['--', '30'], ['--foreground', '--', '30']] {
+		mut all := [tool_exe]
+		all << before
+		all << [tool_exe, '--foreground', 'abc', tree_exe]
+		res := os.exec(all)
+		assert res.output.contains('Invalid timeout: abc'), '${before}: ${res.output}'
+	}
 }
 
 fn test_the_help_lists_the_options() {

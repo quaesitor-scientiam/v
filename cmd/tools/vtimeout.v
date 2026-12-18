@@ -159,7 +159,7 @@ fn main() {
 	fp.arguments_description('timeout_in_seconds CMD [ARGS]')
 	fp.limit_free_args_to_at_least(2)!
 
-	foreground := fp.bool('foreground', 0, false, 'Keep CMD in the foreground: on Unix it can read from the terminal and change its settings then, on Windows it gets Ctrl-C itself. Only CMD itself is ended then, not what it started. Goes before the timeout.')
+	foreground := fp.bool('foreground', 0, false, 'Keep CMD in the foreground: on Unix it can read from the terminal and change its settings then, on Windows it gets Ctrl-C itself. Only CMD itself is ended then, not what it started. It has to be the first argument.')
 	if fp.bool('help', `h`, false, 'Show this help screen.') {
 		println(fp.usage())
 		exit(0)
@@ -170,13 +170,13 @@ fn main() {
 		exit(125) // mimic the exit codes of `timeout` in coreutils
 	}
 	// The parser also takes options from behind the limit. There this one can be meant for CMD, so it is
-	// refused without a `--`, as an option that `v timeout` does not know is.
-	for arg in os.args#[2..] {
+	// taken as the first argument only, and refused in any other place before a `--`.
+	for i, arg in os.args#[1..] {
 		if arg == '--' {
 			break
 		}
-		if arg == '--foreground' || arg.starts_with('--foreground=') {
-			eprintln('Argument error: `${arg}` goes before the timeout. Put `--` before CMD to pass it to CMD.')
+		if i > 0 && (arg == '--foreground' || arg.starts_with('--foreground=')) {
+			eprintln('Argument error: `${arg}` has to be the first argument. Put `--` before CMD to pass it to CMD.')
 			exit(125)
 		}
 	}
