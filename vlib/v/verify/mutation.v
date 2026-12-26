@@ -2,9 +2,8 @@ module verify
 
 import v.flat
 
-// Dynamic array assignment can share storage. Only a fresh literal or clone
-// has a buffer of its own; another array that becomes mutable, or an alias of a
-// mutable one, makes every later write change all arrays.
+// Dynamic array assignment can share storage. A literal, clone or fixed array slice
+// owns its buffer. A mutable alias can make every later write affect all arrays.
 fn (mut g Generator) check_array_source(id flat.NodeId, value Value, mutable bool, state State) ! {
 	inner := g.unwrap_value(id)
 	if inner != id {
@@ -13,6 +12,7 @@ fn (mut g Generator) check_array_source(id flat.NodeId, value Value, mutable boo
 	}
 	node := g.a.node(id)
 	if node.kind in [.array_literal, .array_init] { return }
+	if node.kind == .index && node.value == 'range' && value.term in g.array_copies { return }
 	if node.kind == .call && node.children_count == 1 {
 		callee := g.a.child_node(node, 0)
 		if callee.kind == .selector && callee.value == 'clone' { return }
@@ -695,6 +695,7 @@ fn (mut g Generator) append_element(node &flat.Node, mut state State) ! {
 			mut stored := array.term
 			for index in 0 .. known {
 				position := '(_ bv${index} ${g.word_bits})'
+				g.constrain_copied_element(rhs.term, position)
 				stored = '(store ${stored} (bvadd ${array.length} ${position}) (select ${rhs.term} ${position}))'
 			}
 			g.array_term(array.element_type, stored)
@@ -702,6 +703,14 @@ fn (mut g Generator) append_element(node &flat.Node, mut state State) ! {
 			g.fresh_array(array.element_type)
 		}
 		if g.escaped_terms[array.term] { g.escaped_terms[term] = true }
+		if known >= 0 {
+			if array.element_type.is_scalar() {
+				for index in 0 .. known {
+					g.record_array_cell(term, '(bvadd ${array.length} (_ bv${index} ${g.word_bits}))')
+				}
+			}
+			if origin := g.array_copies[array.term] { g.array_copies[term] = origin }
+		}
 		state.bindings[owner.value] = Binding{ is_mut: true, value: Value{ ...array, term: term, length: length } }
 		return
 	}
@@ -848,8 +857,10 @@ fn (mut g Generator) store_element(name string, array Value, index string, term 
 		return
 	}
 	updated := g.array_term(array.element_type, '(store ${array.term} ${index} ${term})')
+	if array.element_type.is_scalar() { g.record_array_cell(updated, index) }
 	// The array still shares the buffer it shared before.
 	if g.escaped_terms[array.term] { g.escaped_terms[updated] = true }
+	if origin := g.array_copies[array.term] { g.array_copies[updated] = origin }
 	state.bindings[name] = Binding{ is_mut: true, value: Value{ ...array, term: updated, length: length } }
 }
 
@@ -862,11 +873,20 @@ fn (mut g Generator) grown_length(node &flat.Node, left string, right string, te
 	return length
 }
 
+fn (g &Generator) sequence_bound(value Value) int {
+	if value.fixed_length >= 0 { return value.fixed_length }
+	return g.sequence_bounds[value.length] or { constant_length(value.length) }
+}
+
 fn (mut g Generator) merge_sequence(node &flat.Node, condition string, left Value, right Value) !Value {
 	length := if left.length == right.length {
 		left.length
 	} else {
-		g.define('(ite ${condition} ${left.length} ${right.length})', .integer).term
+		selected := g.define('(ite ${condition} ${left.length} ${right.length})', .integer).term
+		a := g.sequence_bound(left)
+		b := g.sequence_bound(right)
+		if a >= 0 && b >= 0 { g.sequence_bounds[selected] = if a > b { a } else { b } }
+		selected
 	}
 	if left.typ == .text && left.text_parts + right.text_parts + 1 > max_text_parts {
 		return g.text_of_length(length)
@@ -878,6 +898,11 @@ fn (mut g Generator) merge_sequence(node &flat.Node, condition string, left Valu
 	}
 	term := g.array_term(left.element_type, '(ite ${condition} ${left.term} ${right.term})')
 	if g.escaped_terms[left.term] || g.escaped_terms[right.term] { g.escaped_terms[term] = true }
+	// Conditional writes can still refer to the same original copy.
+	if origin := g.array_copies[left.term] {
+		other := g.array_copies[right.term] or { ArrayCopy{} }
+		if origin.base == other.base { g.array_copies[term] = origin }
+	}
 	return Value{ ...left, term: term, length: length }
 }
 

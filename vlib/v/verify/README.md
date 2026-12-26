@@ -64,7 +64,13 @@ their length.
 `mut` struct and scalar array parameters are mutable locals of the callee's proof; the
 caller's variable gets a fresh value after the call. Strings and scalar arrays can be
 returned; callers receive a fresh sequence. `for c in s` visits a string's bytes. String
-slices are checked and read the same bytes; array slices are skipped.
+slices are checked and read the same bytes. Checked slices of fixed scalar arrays
+copy the selected elements. A dynamic array slice stored in a local keeps its
+length, but its elements are unknown because the buffer can be shared.
+For integer and Boolean arrays, the verifier checks `in`, `!in`, `contains`, `index`
+and `last_index` using built-in equality.
+It compares every element for arrays bounded by 16 elements. Otherwise it models a match
+with a symbolic index and uses observed reads and writes to constrain the search.
 C headers, inserted C, link flags, raw C conditionals and macros that cannot
 rename V-emitted identifiers are trusted toolchain inputs; other macros, `#pragma` and
 unknown directives block the module.

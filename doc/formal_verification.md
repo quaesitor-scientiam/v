@@ -113,10 +113,7 @@ pub fn minmax(a u32, b u32) (lo u32, hi u32)
 		lo <= hi
 		(lo == a && hi == b) || (lo == b && hi == a)
 {
-	if a > b {
-		return b, a
-	}
-	return a, b
+	return if a > b { b, a } else { a, b }
 }
 ```
 
@@ -129,14 +126,24 @@ binding names instead of the implicit `result` in these functions.
 The verifier supports explicit return expressions for each slot, forwarding a call with
 the same slots (`return minmax(a, b)`), and direct destructuring declarations such as
 `lo, hi := minmax(a, b)` or `_, hi := minmax(a, b)`, and assignments to existing locals such
-as `lo, hi = minmax(a, b)`. Returning a multi-value branch expression is not yet modeled.
+as `lo, hi = minmax(a, b)`. An `if` or `match` can supply the named results. Each arm can
+give comma-separated values or forward a call with matching slots. The verifier checks
+the postconditions under the condition for each arm. If an enum value matches no arm,
+the verifier checks the postconditions with an unknown value for each slot.
+
 `a, b := x, y` and `a, b = b, a` evaluate every value before storing any, as V does, for
-scalar, string and struct locals.
+scalar, string and struct locals. When an `if` or `match` supplies comma-separated
+values, the verifier tracks compatible scalar and string slots under the same branch
+condition. For example, after `lo, hi := if a > b { b, a } else { a, b }` with integer
+inputs, it can prove `lo <= hi`. Other slots remain unknown.
 
 Unnamed multiple returns such as `(u64, u64)` are verified too, and their slots may also be
 `f32` or `f64`. Contracts cannot name these slots, so a caller learns nothing about the
 returned values beyond their types. When a slot has another type, as in `(string, int)`, the
-returned values are checked and callers know nothing about them.
+returned values are checked and callers know nothing about them. An `if` or `match`
+expression can supply several unnamed results. For example, in
+`return if d == 0 { 0, 0 } else { n / d, n % d }`, the verifier checks the division and remainder
+under the condition `d != 0`.
 
 The third clause is necessary to specify a maximum: merely returning a value at least as large
 as both inputs would also allow always returning the largest `u32`.
@@ -745,14 +752,83 @@ The same holds for a struct literal that lists its fields in another order than 
 or that has an array or map literal in a field, which V builds first.
 
 Mutable string variables support reassignment, `+` and `+=`. Concatenation checks that the
-length and trailing zero fit in an `int`. Indexing reads UTF-8 bytes, and `for c in s`
-visits the bytes of an immutable string. Equality and inequality are exact when one byte
-length is known and at most 256; otherwise equal strings only have equal lengths, and the
-result is unknown. An `if` expression can choose between strings. A symbolic byte lookup can
-expand up to 256 concatenations and conditional choices, counting reused parts each time.
+length and trailing zero fit in an `int`. Indexing and iteration read UTF-8 bytes.
+In `for i, c in s`, the loop checks the current `s.len` and reads `s[i]` at the start
+of each iteration. If the body reassigns `s`, the next iteration uses the new string
+at the next index. Shortening the string can end the loop and extending it can add
+iterations. When the length changes, the verifier uses the remaining loop expansion
+budget to check the successive bounds.
+
+A loop over a string literal visits its bytes in order. In `for i, c in a + b`, V
+concatenates the strings once before the loop. The first byte of a nonempty `b` has
+index `a.len` in the joined string. Reassigning either operand in the body leaves the
+joined bytes unchanged. Parentheses around the iterable preserve how V reads it.
+For example, `(a + b)` still captures the concatenation and `(s)` still reads the current
+value of the variable `s` on each iteration.
+
+A loop over a checked string slice also captures its bytes before the first iteration.
+In `for i, c in s[1..]`, the first byte has index `i == 0` and value `s[1]` from before the
+loop. Reassigning the source or changing a bound in the loop body leaves the captured
+bytes unchanged.
+
+In `for i, c in if flag { a } else { b }`, V selects a string once before the loop.
+The same applies to a `match` expression that returns a string. Only the selected branch
+runs, so a slice in that branch needs to be in bounds only when the branch is taken.
+Changing the condition or reassigning either string in the loop leaves the selection
+unchanged. If the body might write to shared storage, the verifier keeps the selected
+length and treats the bytes as unknown.
+
+Equality and inequality are exact when one byte length is known and at most 256 or both
+operands are ordinary string literals. Otherwise,
+the solver can disprove equality by finding a length difference or any in-bounds byte that
+differs. This lets it prove, for example, that `s[..] == s`. Different lengths or different
+first or last bytes also establish inequality.
+
+String ordering (`<`, `<=`, `>`, `>=`) compares unsigned bytes. The first differing byte
+decides the order. If one string is a prefix of the other, the shorter string sorts first.
+The verifier checks ordering exactly when either operand has a known length of at most
+256 bytes, when both are ordinary literals, or when both refer to the same byte sequence.
+
+For other strings, the verifier can use ordering in contracts and assertions. It considers
+where the common prefix could end, either at a differing byte or at the end of a string.
+It checks agreement at the first and last bytes of the prefix and at tracked positions
+read by the program. A difference at an unchecked position can leave the order unproved.
+The comparisons respect equality and transitivity, so `a < b && b <= c` proves `a < c`.
+Repeated ordering comparisons of the same values share one entry in the symbolic
+comparison limit below. After that limit, ordering new pairs gives an unknown result in
+function bodies and is unsupported in contracts and constant initializers.
+
+Repeated comparisons of the same symbolic string values agree even when the operands
+are reversed. Equality is transitive, so `a == b && b == c` proves `a == c`. Two strings
+that both differ from a third can still be equal to each other.
+
+Equality and ordering chains can include literals. For example, `a == b && b == 'abc'`
+proves `a == 'abc'`, and `a <= 'abc' && 'adc' <= b` proves `a < b`. The verifier orders
+literals by their decoded bytes, so `'abc'` and `'a\x62c'` have the same value.
+
+Per function, the verifier links up to 256 exact byte comparisons to symbolic chains,
+including comparisons between two fixed-length slices. Equality and ordering share this
+limit. Comparisons between two ordinary literals do not count toward it. Further exact
+comparisons still check every byte, but the verifier may miss a connection to another
+comparison.
+
+The verifier also checks positions read from either string. For example, if `a[i] != b[i]`
+then `a != b`, and if `a == b` then `a[i] == b[i]` at any checked index. To bound the work,
+the verifier tracks up to 256 byte reads, 256 symbolic string comparisons and 256 links
+between them per function. Beyond these limits, or when the program never reads a differing
+interior byte, inequality can remain unproved.
+
+An `if` expression can choose between strings. A symbolic byte lookup can expand up to 256
+concatenations and conditional choices, counting reused parts each time.
 A string slice such as `s[1..3]`, `s[..n]` or `s[i..]` checks that its bounds are not
-negative, in order and at most the length, and reads the same bytes. `s#[i..j]` of a string or
-an array has no checks; its result is at most as long as `s`.
+negative, in order and at most the length, and reads the same bytes. The verifier keeps
+the slice length when both bounds are known. An omitted lower bound is zero. An omitted
+upper bound uses the source length when known. For example, if both strings have at least
+five bytes and `a[2] != b[2]`, the verifier can prove `a[1..5] != b[1..5]` by comparing
+all four bytes. The same 256-byte limit applies to exact slice comparisons.
+
+A slice written as `s#[i..j]` of a string or an array has no checks. Its result is at most
+as long as `s`.
 
 The branches of an `if`, `match` or `or` that gives a value can run statements and calls, and the
 value can be a number, a string, a struct or an opaque value. A `match` over an enum without `else`
@@ -765,9 +841,32 @@ unless it can change one, and forgets the elements of every array and string. St
 such as `s.str[i] = b` in `unsafe` forget the bytes too. Array mutation inside value branches is
 skipped; a string variable can get a new value there.
 
-A slice `a[i..j]` checks its bounds and shares the buffer of `a`: its length is exact and its
-elements are unknown. `x in values` of an array is an unknown result. Allocation and capacity
-management are outside the proof.
+A checked slice `part := a[lo..hi]` of a fixed array copies the selected elements into a
+dynamic array. For scalar elements and bounds without side effects, the verifier relates
+`part[i]` to the value of `a[lo + i]` at the time of the copy. Later writes to either array
+leave the other unchanged. The bounds and index can be symbolic.
+
+A dynamic array slice can share storage with its source. For such a slice stored in a local,
+the verifier tracks its length and treats its elements as unknown. A loop that iterates the
+slice directly can also track its elements. Allocation and capacity management are outside
+the proof.
+
+For integer and Boolean arrays, the verifier checks `x in values`, `x !in values` and
+`values.contains(x)`. It also tracks the first match with `values.index(x)` and the last
+with `values.last_index(x)`. Both methods return `-1` when the value is absent.
+The search requires side-effect-free operands and built-in equality without a narrowing
+conversion. With a known upper bound of at most 16 elements, the verifier compares each
+element. If branches select arrays of different lengths, only the selected elements count.
+Membership directly in a literal such as `x in [1, 2, 3]` is checked separately.
+
+For larger arrays and runtime lengths, a successful search requires an in-bounds index
+whose element equals `x`. The verifier uses reads and writes to identify matches, so it
+can prove `values[i] in values` after checking the index. If `x !in values`, a later
+read from the same array state must differ from `x`. If `values[i] == x` at a checked
+index, the first match is at or before `i` and the last is at or after `i`.
+Writes produce a new array state.
+The verifier keeps up to 256 earlier cell observations per function. It can still report
+a counterexample if the only match is in a cell it has not tracked.
 
 Successful bounds proofs do not currently remove runtime checks. Such an optimization needs
 a compiler-integrated proof artifact tied to the exact source, dependencies, target, and build
@@ -1030,11 +1129,25 @@ every iteration, also for a mutable array that the body writes or reassigns, as 
 [a, b]` loops over the literal, and `for x in f()` over a call result, which V evaluates once,
 also with `!` or an `or` block. An unmodeled local, constant or field of an array type is read the
 same way when the body cannot write memory. When the body can write memory, the elements of a call
-result are unknown, since its buffer can be shared. `for x in a[i..j]` loops over a slice, which V
-also evaluates once; its bounds are checked and must not write memory, its length is exact, and
-its elements are unknown. `for k, v in m` over an unmodeled map binds a key and a value of unknown
+result are unknown, since its buffer can be shared.
+
+In `for i, x in a[lo..hi]`, V evaluates the slice once. The verifier checks the bounds,
+which must not write memory. The index starts at zero, and `x` corresponds to `a[lo + i]`
+using the original value of `lo`. A fixed array slice copies its elements, so writes to the
+source leave the loop values unchanged. A dynamic array slice shares its buffer. If the
+body might write shared memory, the verifier keeps the length and treats the elements as
+unknown.
+
+`for k, v in m` over an unmodeled map binds a key and a value of unknown
 contents in every iteration, for an unknown number of entries; when the body can write memory,
 every iteration reads that number again. `r == nil` for a reference is unknown.
+
+In `for i, x in if flag { a } else { b }`, V selects the array once before the loop.
+The same rule applies to a `match` expression. The index and length refer to the selected
+array even if the body changes the condition. V copies a fixed array, so writing to the
+source leaves the loop's elements unchanged. A dynamic array can share its buffer with
+the source. If the body might write to that buffer, the verifier keeps the selected
+length and treats the elements as unknown.
 
 Functions can return strings and scalar arrays, including fixed arrays of the declared length.
 Calls to them are never expanded: the caller receives a fresh sequence of the declared type,
@@ -1153,8 +1266,9 @@ opaque parameter of a checked callee accepts any value, such as `none`, after ch
 `a.sort()`, `a.sort_with_compare(f)` and `a.reverse_in_place()` give a mutable local array fresh
 elements of the same length, and `a.sorted()` and `a.reverse()` return such an array; a
 comparison that can call code runs like an abstract call, and so does a closure as the
-comparator of `sort_with_compare`. For elements of a builtin type, `a.contains(x)` is a fresh
-Boolean, and `a.index(x)` and `a.last_index(x)` are -1 or an unknown index inside the array.
+comparator of `sort_with_compare`. When element equality is unknown, as for `[]string`,
+`a.contains(x)` is a fresh Boolean and `a.index(x)` and `a.last_index(x)` are `-1` or
+an unknown index inside the array.
 `a.join(sep)`, `a.join_lines()`, `[]u8.bytestr()`, `[]u8.hex()` and `[]rune.string()` return new
 strings, which share no memory with a mutable array. An enum shorthand argument such as
 `.not_found` takes the enum of the parameter, and `x in [a, b]` compares `x` with each element.
@@ -1374,11 +1488,17 @@ invariants, value branches in invariants or guards, `break` and `continue` are u
 
 ### Conditional loops without invariants
 
-A `for condition` loop without leading invariants is expanded instead. Each of at most eight
-iterations evaluates the guard and runs the body on the paths where it holds. Paths that leave by
-a false guard or a `break` merge after the loop, and `continue` joins the next guard test. A
-separate goal, `loop exits within 8 iterations`, proves that the guard is false after the last
-expansion, so the expansion covers every execution. A loop that can run longer is checked for [one
+An empty loop body can leave all the work to the condition. For example, in
+`for reader.next()! {}` the call may change the reader, propagate an error or return a Boolean.
+The verifier checks [one arbitrary iteration](#loops-beyond-the-expansion-budget), including the
+call that returns false on normal exit. It makes no termination claim.
+
+For a nonempty body without leading invariants, the verifier first tries to expand the loop.
+Each of at most eight iterations evaluates the guard and runs the body on the paths where it
+holds. Paths that leave by a false guard or a `break` merge after the loop, and `continue`
+joins the next guard test. A separate goal, `loop exits within 8 iterations`, proves that the
+guard is false after the last expansion, so the expansion covers every execution.
+A loop that can run longer is checked for [one
 arbitrary iteration](#loops-beyond-the-expansion-budget) when its condition compares a local with
 a bound that the loop does not write and every iteration steps the local towards that bound by a
 literal, as in `for i < s.len && s[i] == x { i++ }`. Other expanded loops keep the exit goal.

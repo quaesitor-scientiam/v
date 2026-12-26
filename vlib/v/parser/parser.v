@@ -212,6 +212,7 @@ mut:
 	comptime_value_undos              []ComptimeValueUndo
 	comptime_value_scopes             []int
 	pending_flag                      bool
+	parsed_lifetime_names             []u32
 	pending_json_as_number            bool // `@[json_as_number]` seen before the next enum decl
 	pending_params                    bool
 	pending_typedef                   bool
@@ -891,7 +892,10 @@ fn (mut p Parser) parse_buffer(path string, stable_src string) {
 	if p.prefs.is_fmt {
 		p.a.formatter_migrate_json2 = p.prefs.migrate_json2
 		p.a.formatter_file_sources[p.cur_file_id] = stable_src
-		p.collect_formatter_comments(file, stable_src)
+		p.collect_source_comments(file, stable_src)
+	} else if p.prefs.backend in ['js', 'ts'] {
+		// The JS/TS backends carry preceding doc comments into the JSDoc they emit.
+		p.collect_source_comments(file, stable_src)
 	}
 	p.report_misplaced_line_directives()
 	p.collect_scanner_diagnostics()
@@ -1061,7 +1065,9 @@ fn (mut p Parser) vsh_implicit_os_import(ids []flat.NodeId) ?flat.NodeId {
 	})
 }
 
-fn (mut p Parser) collect_formatter_comments(file &token.File, source string) {
+// collect_source_comments records every comment of a file for syntax-preserving
+// tools (vfmt) and for backends that reproduce documentation (js/ts).
+fn (mut p Parser) collect_source_comments(file &token.File, source string) {
 	mut s := scanner.new_scanner(p.prefs, .scan_comments)
 	s.init(file, source)
 	for {
@@ -1909,6 +1915,11 @@ fn (mut p Parser) apply_decl_attrs(decl_id flat.NodeId) {
 	if p.prefs.is_fmt && p.pending_decl_attr_sources.len > 0 {
 		p.a.formatter_sources[int(attr_id)] = p.pending_decl_attr_sources.join('\n')
 	}
+	if p.pending_decl_attrs.any(it.all_before(':').trim_space() == 'deprecated') {
+		// Mirror the attribute on the declaration itself: backends and tools
+		// that only need "is this deprecated" should not scan directives.
+		p.a.nodes[int(id)].flags |= flat.node_flag_deprecated
+	}
 	p.pending_decl_attrs.clear()
 	p.pending_decl_attr_kinds.clear()
 	p.pending_decl_attr_sources.clear()
@@ -2122,14 +2133,15 @@ fn (mut p Parser) fn_decl() flat.NodeId {
 		if p.tok == .dot {
 			qualified_start := name_pos
 			p.next()
-			if name == 'C' || name == 'JS' {
-				// C.func or JS.func
+			if name == 'C' || name == 'JS' || name == 'TS' {
+				// C.func, JS.func or TS.func
 				interop_prefix := name
 				if (p.cur_file.ends_with('.c.v') || p.cur_file.ends_with('.c.vv'))
-					&& interop_prefix == 'JS' && !p.prefs.is_fmt {
-					p.record_diagnostic_span('JS code is not allowed in .c.v files, please move it to a .js.v file',
+					&& interop_prefix in ['JS', 'TS'] && !p.prefs.is_fmt {
+					p.record_diagnostic_span('${interop_prefix} code is not allowed in .c.v files, please move it to a .${interop_prefix.to_lower()}.v file',
 						qualified_start, qualified_start + interop_prefix.len)
-				} else if (p.cur_file.ends_with('.js.v') || p.cur_file.ends_with('.js.vv'))
+				} else if (p.cur_file.ends_with('.js.v') || p.cur_file.ends_with('.js.vv')
+					|| p.cur_file.ends_with('.ts.v') || p.cur_file.ends_with('.ts.vv'))
 					&& interop_prefix == 'C' && !p.prefs.is_fmt {
 					p.record_diagnostic_span('C code is not allowed in .js.v files, please move it to a .c.v file',
 						qualified_start, qualified_start + interop_prefix.len)
@@ -3100,7 +3112,7 @@ fn (mut p Parser) struct_decl() flat.NodeId {
 	name_start := p.tok_pos
 	mut name := p.expect(.name)
 	name_end := name_start + name.len
-	if (name == 'C' || name == 'JS') && p.tok == .dot {
+	if (name == 'C' || name == 'JS' || name == 'TS') && p.tok == .dot {
 		for p.tok == .dot {
 			p.next()
 			name += '.' + p.expect_name_or_keyword()
@@ -4105,9 +4117,9 @@ fn (mut p Parser) type_decl() flat.NodeId {
 	is_pub := p.pending_decl_pub
 	p.pending_decl_pub = false
 	p.next() // skip 'type'
-	// C. or JS. prefix
+	// C., JS. or TS. prefix
 	mut language_prefix := ''
-	if p.tok == .name && (p.lit == 'C' || p.lit == 'JS') {
+	if p.tok == .name && (p.lit == 'C' || p.lit == 'JS' || p.lit == 'TS') {
 		language_prefix = p.lit + '.'
 		p.next()
 		if p.tok == .dot {
@@ -4407,9 +4419,11 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 	// generic params
 	mut generic_params := []string{}
 	mut generic_constraints := []u32{}
+	lifetime_params_start := p.parsed_lifetime_names.len
 	if p.tok == .lsbr {
 		generic_params, generic_constraints = p.parse_generic_params()
 	}
+	interface_lifetimes := p.parsed_lifetimes_since(lifetime_params_start)
 	if p.tok == .semicolon && p.peek() == .lcbr {
 		p.next()
 	}
@@ -4461,10 +4475,11 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 			field_name += '.' + p.expect_name_or_keyword()
 		}
 		mut method_generic_params := []string{}
+		method_lifetime_params_start := p.parsed_lifetime_names.len
 		method_generic_start := p.tok_pos
 		if p.tok == .lsbr && p.peek() in [.name, .lifetime] {
 			if p.peek() == .lifetime {
-				// Compiler parsing erases interface method lifetimes; formatter parsing keeps
+				// Keep named lifetimes in metadata. Formatter parsing also keeps
 				// their source-facing generic parameter spelling.
 				lifetime_params := p.parse_generic_param_names()
 				if p.prefs.is_fmt {
@@ -4476,6 +4491,7 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 				method_generic_params = p.parse_generic_param_names()
 			}
 		}
+		method_lifetime_params := p.parsed_lifetimes_since(method_lifetime_params_start)
 		if !p.prefs.is_fmt && generic_params.len == 0 && method_generic_params.len > 0 {
 			p.record_diagnostic_span('non-generic interface `${name}` cannot define a generic method',
 				method_generic_start, method_generic_start + 1)
@@ -4530,7 +4546,9 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 						param_name = p.expect_name_or_keyword()
 					}
 				}
+				param_lifetimes_start := p.parsed_lifetime_names.len
 				mut ptype := p.parse_type_name_bytes()
+				param_lifetimes := p.parsed_lifetimes_since(param_lifetimes_start)
 				param_end := p.prev_tok_end
 				// V has no default parameter values: diagnose `=` here instead of
 				// letting the loop re-enter on it and shred the rest of the
@@ -4567,6 +4585,11 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 					}
 					pos:    param_pos
 				})
+				if param_lifetimes != 0 {
+					p.a.nodes[int(param_id)].set_lifetime_syntax(flat.LifetimeSyntax{
+						type_uses: param_lifetimes
+					})
+				}
 				params << param_id
 				p.record_formatter_param_end(param_id, param_end)
 				if p.tok == .comma {
@@ -4579,10 +4602,12 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 			param_list_end := p.tok_pos
 			p.check(.rpar) // skip )
 			mut ret_type := u32(0)
+			result_lifetimes_start := p.parsed_lifetime_names.len
 			if p.tok != .semicolon && p.tok != .rcbr && p.tok != .eof
 				&& !(is_spec && p.tok == .lcbr) {
 				ret_type = p.parse_type_name()
 			}
+			result_lifetimes := p.parsed_lifetimes_since(result_lifetimes_start)
 			mut clauses := []flat.NodeId{}
 			if is_spec {
 				if p.tok == .semicolon && p.peek() == .lcbr { p.next() }
@@ -4624,6 +4649,12 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 				children_count: flat.child_count(method_children.len)
 				pos:            p.span_to(attr_start)
 			})
+			if method_lifetime_params != 0 || result_lifetimes != 0 {
+				p.a.nodes[int(method_id)].set_lifetime_syntax(flat.LifetimeSyntax{
+					parameters: method_lifetime_params
+					type_uses:  result_lifetimes
+				})
+			}
 			ids << method_id
 			p.record_formatter_param_list_end(method_id, param_list_end)
 			if is_unsafe && p.prefs.is_fmt {
@@ -4666,7 +4697,7 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 		p.spec_interface_methods[name] = spec_methods
 	}
 	start := p.add_children(ids)
-	return p.add_node(flat.Node{
+	id := p.add_node(flat.Node{
 		kind:           .interface_decl
 		flags:          if is_spec { flat.node_flag_spec_interface } else { u8(0) }
 		op:             if is_pub { .arrow } else { .none }
@@ -4676,6 +4707,10 @@ fn (mut p Parser) interface_decl() flat.NodeId {
 		children_count: flat.child_count(ids.len)
 		pos:            p.span_to(interface_start)
 	})
+	if interface_lifetimes != 0 {
+		p.a.nodes[int(id)].set_lifetime_syntax(flat.LifetimeSyntax{ parameters: interface_lifetimes })
+	}
+	return id
 }
 
 fn (mut p Parser) import_stmt() flat.NodeId {
@@ -8779,6 +8814,7 @@ fn (mut p Parser) parse_generic_params() ([]string, []u32) {
 			if p.tok == .comma {
 				expect_name = true
 			} else if expect_name && p.tok == .lifetime {
+				p.parsed_lifetime_names << flat.source_type_id(p.lit[1..])
 				if p.prefs.is_fmt {
 					names << p.lit
 					constraints << u32(0)
@@ -12699,6 +12735,61 @@ fn (mut p Parser) expr_with_lhs(first flat.NodeId, min_bp token.BindingPower) fl
 	return p.expr_with_lhs_context(first, min_bp, false, false, false, false)
 }
 
+// A statement starting with an identifier treats `<<` as append, whose right
+// side is the whole expression. In a value branch only the final statement
+// yields a value, so it uses ordinary shift precedence. Earlier appends, and
+// branches of statement-form if/match/unsafe, retain their statement grammar.
+fn (mut p Parser) value_branch(id flat.NodeId) flat.NodeId {
+	if int(id) < 0 {
+		return id
+	}
+	node := p.a.node(id)
+	match node.kind {
+		.if_expr, .match_stmt {
+			for i in 1 .. node.children_count {
+				p.value_branch(p.a.child(node, i))
+			}
+		}
+		.block, .match_branch, .expr_stmt {
+			if node.children_count > 0 {
+				p.value_branch(p.a.child(node, node.children_count - 1))
+			}
+		}
+		.infix {
+			if node.op == .left_shift {
+				p.restore_shift_precedence(id)
+			}
+		}
+		else {}
+	}
+	return id
+}
+
+// Rotate a << (b op c) to (a << b) op c down the unparenthesized left
+// spine. Only exponentiation binds more tightly than shift. Reuse both
+// nodes so each child still precedes its parent in the flat tree.
+fn (mut p Parser) restore_shift_precedence(id flat.NodeId) {
+	mut shift_id := id
+	for {
+		shift := p.a.node(shift_id)
+		rhs_id := p.a.child(shift, 1)
+		rhs := p.a.node(rhs_id)
+		if rhs.kind != .infix || rhs.op == .power || rhs.children_count != 2 {
+			break
+		}
+		lhs := p.a.child(shift, 0)
+		middle := p.a.child(rhs, 0)
+		p.a.nodes[int(shift_id)].op = rhs.op
+		p.a.children[shift.children_start] = rhs_id
+		p.a.children[shift.children_start + 1] = p.a.child(rhs, 1)
+		p.a.nodes[int(rhs_id)].op = .left_shift
+		p.a.nodes[int(rhs_id)].pos = token.new_span(shift.pos.id, shift.pos.offset, p.a.node(middle).pos.end)
+		p.a.children[rhs.children_start] = lhs
+		p.a.children[rhs.children_start + 1] = middle
+		shift_id = rhs_id
+	}
+}
+
 fn (mut p Parser) stmt_expr() flat.NodeId {
 	is_stmt_ident := p.tok_can_be_decl_name()
 	lhs := p.prefix_expr(false)
@@ -14729,13 +14820,13 @@ fn (mut p Parser) prefix_expr(stop_at_struct_field bool) flat.NodeId {
 			return p.add(flat.NodeKind.empty)
 		}
 		.key_if {
-			return p.if_stmt()
+			return p.value_branch(p.if_stmt())
 		}
 		.key_match {
 			if p.keyword_token_is_ident_expr() {
 				return p.keyword_ident_expr()
 			}
-			return p.match_stmt(stop_at_struct_field)
+			return p.value_branch(p.match_stmt(stop_at_struct_field))
 		}
 		.key_fn {
 			return p.fn_literal()
@@ -14861,7 +14952,7 @@ fn (mut p Parser) prefix_expr(stop_at_struct_field bool) flat.NodeId {
 		.key_unsafe {
 			unsafe_start := p.span_start()
 			p.next()
-			return p.unsafe_block_stmt(unsafe_start)
+			return p.value_branch(p.unsafe_block_stmt(unsafe_start))
 		}
 		.ellipsis {
 			// spread: ...expr
@@ -18795,7 +18886,18 @@ fn (mut p Parser) consume_lifetime_type_param() string {
 	}
 	lifetime := p.lit
 	p.next()
+	p.parsed_lifetime_names << flat.source_type_id(lifetime[1..])
 	return lifetime
+}
+
+fn (p &Parser) parsed_lifetimes_since(start int) u32 {
+	if start == p.parsed_lifetime_names.len {
+		return 0
+	}
+	if start + 1 == p.parsed_lifetime_names.len {
+		return p.parsed_lifetime_names[start]
+	}
+	return flat.source_type_id(p.parsed_lifetime_names[start..].map(flat.source_type_name(it)).join(','))
 }
 
 fn lifetime_type_text(lifetime string, typ string) string {

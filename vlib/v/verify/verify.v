@@ -54,14 +54,16 @@ mut:
 	for_all bool @[skip]
 	// The logic and the definitions that `smtlib` starts with. Goals of one function share
 	// the memory of the definitions, whose number grows with every goal.
-	logic       string   @[skip]
-	definitions []string @[skip]
+	logic         string   @[skip]
+	literal_ranks string   @[skip]
+	definitions   []string @[skip]
 }
 
 // query returns the SMT-LIB text whose unsatisfiability proves an obligation.
 pub fn (obligation &Obligation) query() string {
 	if obligation.logic == '' { return obligation.smtlib }
-	return '(set-logic ${obligation.logic})\n' + obligation.definitions.join('\n') + obligation.smtlib
+	return '(set-logic ${obligation.logic})\n' + obligation.literal_ranks +
+		obligation.definitions.join('\n') + obligation.smtlib
 }
 
 // Program contains proof conditions and explicit coverage gaps for selected source snapshots.
@@ -113,6 +115,8 @@ struct ArrayRange {
 }
 
 struct Value {
+	// Results of a comma expression in a value branch, in assignment order.
+	slots []Value
 	// Declared element constraint, independent of facts about current contents.
 	element_bounds string
 	target         string
@@ -239,8 +243,20 @@ mut:
 	calls_unseen         map[string]bool
 	escapes              map[string]bool
 	// Terms of call results that can share memory with escaped locals.
-	escaped_terms map[string]bool
-	array_ranges  map[string]ArrayRange
+	escaped_terms  map[string]bool
+	array_ranges   map[string]ArrayRange
+	array_copies   map[string]ArrayCopy
+	array_searches map[string]ArraySearch
+	array_cells    []ArrayCell
+	// Literal terms keep their decoded bytes, even across different spellings.
+	text_literals     map[string]string
+	literal_classes   map[string]int
+	literal_ranks     string
+	mixed_comparisons int
+	text_reads        []TextRead
+	text_comparisons  []TextComparison
+	text_classes      map[string]TextClass
+	text_links        map[string]int
 	// Every statement and call starts a new epoch: memory that the proof does
 	// not model can only change between epochs. Snapshots of unmodeled arrays
 	// are shared by all reads in one epoch.
@@ -304,6 +320,14 @@ mut:
 	snapshot_roots map[string]bool
 	// The array that the innermost `for x in array` loop iterates.
 	loop_array_owner string
+	// Arms of a match used directly as a loop iterable.
+	loop_match_arms []flat.NodeId
+	// Expansion limits keyed by the selected length, independent of buffer writes.
+	sequence_bounds map[string]int
+	// Source and offset of the innermost checked slice loop.
+	loop_slice SliceLoop
+	// The operands captured by the innermost loop over a concatenation.
+	loop_join StringJoinLoop
 	// The array whose `.len` bounds the innermost range loop being expanded.
 	loop_bound_owner string
 	// The number of `unsafe` blocks around the current statement.
@@ -356,8 +380,10 @@ mut:
 	return_element  Scalar
 	return_fixed    int = -1
 	return_bindings []ReturnBinding
-	return_record   string
-	inline_exit     InlineExit
+	// Branch tails that supply the slots of a named return.
+	return_arms   []flat.NodeId
+	return_record string
+	inline_exit   InlineExit
 	// in_literal is set while the body of a function literal is checked.
 	in_literal        bool
 	inline_steps_left int
@@ -1363,11 +1389,15 @@ fn (mut g Generator) multi_assignment(node &flat.Node, count int, mut state Stat
 		}
 	} else if children.len == count + 1
 		&& g.a.node(children[1]).kind in [.if_expr, .match_stmt, .comptime_if] && !g.in_contract {
-		// `a, b := if c { 1, 2 } else { 3, 4 }`: the values are checked, but not known.
+		// Evaluate the branch once, before writing any destination.
 		targets << children[0]
 		targets << children[2..]
-		g.expression(children[1], mut state)!
-		values = []Value{len: count, init: Value{ typ: .opaque }}
+		result := g.expression(children[1], mut state)!
+		if result.slots.len == count {
+			values = result.slots.clone()
+		} else {
+			values = []Value{len: count, init: Value{ typ: .opaque }}
+		}
 	} else {
 		return g.failure(node, 'unsupported multiple assignment')
 	}
@@ -1778,6 +1808,7 @@ fn (mut g Generator) obligation(node &flat.Node, description string, condition s
 		known:          g.known_facts(path)
 		condition:      condition
 		logic:          logic
+		literal_ranks:  g.known_literal_ranks()
 		definitions:    g.known_definitions()
 		smtlib:         '\n(assert ${path})\n(assert (not ${condition}))\n(check-sat)\n'
 		inputs:         g.known_inputs()

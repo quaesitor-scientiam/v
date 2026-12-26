@@ -104,9 +104,18 @@ Operations that accept a `context.Context` stop waiting for pool capacity when t
 is canceled or its deadline passes: `Pool.acquire_ctx`, `DB.acquire_ctx`, `DB.exec_ctx`,
 `DB.exec_one_ctx`, and `DB.exec_param_many_ctx`. Cancellation is checked before checkout,
 while waiting for capacity, after checkout, and before the query starts. The context's own
-error (`context canceled` or `context deadline exceeded`) is returned unchanged. A query
-that has already started cannot be interrupted, because `Driver` has no interrupt hook; its
-connection is still released when the operation returns.
+error (`context canceled` or `context deadline exceeded`) is returned unchanged.
+
+While a query runs, the context-aware operations also watch for cancellation. A driver that
+implements the optional `InterruptDriver.interrupt()` hook is interrupted when the context
+fires, and the operation returns the context error instead of any rows. The pool discards
+the interrupted connection because a statement may leave partial results or an open
+transaction. SQLite uses `sqlite3_interrupt`, which has no effect on an idle connection.
+PostgreSQL uses libpq's `PQgetCancel`/`PQcancel`. MySQL is not implemented: killing the
+query over its own connection does not abort it (measured: the statement runs to completion).
+The MSSQL adapter cannot implement it either: each statement handle lives only inside its
+`exec` call, so another thread has nothing to cancel. Those queries therefore finish before
+the context-aware operation returns, as before; their connection is still released.
 
 Use a checked-out `Conn` to pin several statements to one session. `new_orm_conn` and
 `new_orm_tx` adapt pinned connections for the ORM; see [ORM adapter](#orm-adapter).
@@ -139,13 +148,16 @@ are serialized by the pool. `Stmt.close()` releases every prepared handle and is
 idempotent; using the statement after close returns an error.
 
 A driver can implement `PrepareDriver`, a `Driver` that adds
-`prepare(query) !PreparedStmt`, to provide real prepared statements. SQLite does.
-Drivers without it remain fully usable: their `Stmt` operations call
-`exec_param_many` on each checkout, so nothing is cached and the driver prepares
-the query for every execution. Prepared handles belong to their physical
-connection and are released before that connection is discarded or closed. A
-`PrepareDriver`'s `reset()` must keep its prepared statements valid; the pool
-reuses them across checkouts.
+`prepare(query) !PreparedStmt`, to provide real prepared statements. SQLite,
+MSSQL, PostgreSQL, and MySQL do. Drivers without it remain fully usable: their
+`Stmt` operations call `exec_param_many` on each checkout, so nothing is cached
+and the driver prepares the query for every execution. Prepared handles belong
+to their physical connection and are released before that connection is
+discarded or closed. A `PrepareDriver`'s `reset()` must keep its prepared
+statements valid across checkouts. MySQL resets the session on release, which
+invalidates native statements. Its adapter closes the native handles before
+reset and prepares them again on the next use. Stored procedures return the
+first result set. The adapter drains any remaining results before reuse.
 
 ## Rows iterator and typed scan
 

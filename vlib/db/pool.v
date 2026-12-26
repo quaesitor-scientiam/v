@@ -138,12 +138,34 @@ fn (mut p Pool) take_expired_idle() []PoolSlot {
 	return expired
 }
 
+// Closing a prepared statement can issue a command on the connection.
+// Serialize it with the driver, including validation and cleanup between
+// leases. The pool mutex must not be held while waiting on a driver.
+fn pool_validate_slot(slot PoolSlot) bool {
+	mut state := slot.state
+	state.mu.lock()
+	defer { state.mu.unlock() }
+	mut driver := slot.driver
+	return driver.validate() or { false }
+}
+
 fn pool_close_slot(slot PoolSlot) {
+	mut state := slot.state
+	if !isnil(state) {
+		state.mu.lock()
+		defer { state.mu.unlock() }
+		pool_close_slot_locked(slot)
+		return
+	}
+	pool_close_slot_locked(slot)
+}
+
+fn pool_close_slot_locked(slot PoolSlot) {
 	// Prepared statements belong to the physical connection, so release them
 	// before the driver closes it.
 	if !isnil(slot.state) {
 		mut state := slot.state
-		state.close_all()
+		state.close_all_locked()
 	}
 	mut driver := slot.driver
 	driver.close() or {}
@@ -198,6 +220,10 @@ fn check_context(mut ctx context.Context) ! {
 
 fn (mut p Pool) discard(slot PoolSlot) {
 	pool_close_slot(slot)
+	p.note_discard()
+}
+
+fn (mut p Pool) note_discard() {
 	p.mu.lock()
 	p.open_count--
 	p.wake_waiters()
@@ -206,7 +232,10 @@ fn (mut p Pool) discard(slot PoolSlot) {
 
 fn (p &Pool) wrap(slot PoolSlot) &Conn {
 	return &Conn{
-		state:      &ConnState{ driver: slot.driver }
+		state:      &ConnState{
+			mu:     slot.state.mu
+			driver: slot.driver
+		}
 		pool:       p
 		created_at: slot.created_at
 		id:         slot.id
@@ -221,12 +250,11 @@ pub fn (mut p Pool) acquire() !&Conn {
 	return p.acquire_ctx(mut ctx)
 }
 
-// acquire_ctx returns a fresh handle like acquire, but stops waiting when ctx is
-// canceled or its deadline passes. Cancellation covers waiting for pool capacity
-// and the checkout checks; it does not interrupt a query that is already running,
-// because Driver has no interrupt hook. With acquire_budget set, the wait for
-// capacity/checkout is also bounded; with max_waiters set, excess callers fail
-// fast with `db: pool wait queue full` instead of queuing.
+// acquire_ctx stops waiting for capacity or checkout when the context is
+// canceled or its deadline passes. The pool's acquire_budget also bounds
+// this wait. With max_waiters set, excess callers get "db: pool wait queue full".
+// Context-aware exec methods can also interrupt a running query if the driver
+// implements InterruptDriver.
 pub fn (mut p Pool) acquire_ctx(mut ctx context.Context) !&Conn {
 	budget := time.new_stopwatch()
 	for {
@@ -251,8 +279,7 @@ pub fn (mut p Pool) acquire_ctx(mut ctx context.Context) !&Conn {
 			idle_time := p.max_idle_time
 			p.mu.unlock()
 			validate_watch := time.new_stopwatch()
-			mut driver := slot.driver
-			valid := driver.validate() or { false }
+			valid := pool_validate_slot(slot)
 			p.record_validate(validate_watch)
 			if !valid || pool_slot_expired(slot, lifetime)
 				|| pool_slot_idle_expired(slot, idle_time) {
@@ -375,8 +402,7 @@ pub fn (mut p Pool) acquire_ctx(mut ctx context.Context) !&Conn {
 		}
 		if !isnil(slot.driver) {
 			validate_watch := time.new_stopwatch()
-			mut driver := slot.driver
-			valid := driver.validate() or { false }
+			valid := pool_validate_slot(slot)
 			p.record_validate(validate_watch)
 			p.mu.lock()
 			closed := p.closed
@@ -448,12 +474,13 @@ pub fn (mut p Pool) release(conn &Conn) {
 		state:        conn.slot
 	}
 	state.driver = unsafe { nil }
-	state.mu.unlock()
 	mut driver := slot.driver
 	driver.reset() or {
+		state.mu.unlock()
 		p.discard(slot)
 		return
 	}
+	state.mu.unlock()
 	p.return_slot(slot)
 }
 

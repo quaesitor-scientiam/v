@@ -13,11 +13,13 @@ import v.util
 
 const v_version = '0.5.3'
 const external_commands = [
+	'agent_ir',
 	'api',
 	'ast',
 	'attest',
 	'audit',
 	'bin2v',
+	'browser',
 	'bug',
 	'bug-report',
 	'bug-report-send',
@@ -45,6 +47,7 @@ const external_commands = [
 	'list',
 	'ls',
 	'mcp',
+	'memory',
 	'missdoc',
 	'mod',
 	'new',
@@ -81,6 +84,7 @@ const external_commands = [
 	'tracev',
 	'translate',
 	'unlink',
+	'unsafe-report',
 	'up',
 	'update',
 	'upgrade',
@@ -642,8 +646,8 @@ fn run_external_tool(args []string, command_index int, command string) {
 		'new', 'init' {
 			'vcreate'
 		}
-		'install', 'link', 'list', 'outdated', 'audit', 'attest', 'remove', 'registry', 'search',
-		'show', 'unlink', 'update', 'upgrade', 'why', 'vendor' {
+		'install', 'link', 'list', 'memory', 'outdated', 'audit', 'attest', 'remove', 'registry',
+		'search', 'show', 'unlink', 'update', 'upgrade', 'why', 'vendor' {
 			'vpm'
 		}
 		'vlib-docs' {
@@ -1312,6 +1316,7 @@ fn selected_backend(args []string) string {
 	}
 	return match backend {
 		'js_browser', 'js_node' { 'js' }
+		'typescript' { 'ts' }
 		'native' { pref.native_backend_for_arch(target_arch) }
 		else { backend }
 	}

@@ -50,6 +50,10 @@ pub mut:
 	backend             string = 'c'
 	// Directory of the explicitly selected in-process backend.
 	backend_source string
+	// ext_backend_command is the program of `-b ext:<command>`. The C backend
+	// still generates the C; the program replaces the final C compile/link step.
+	// It is one executable path, never a shell command line.
+	ext_backend_command string
 	// fastc_native_bridge selects separate native ownership for executable output.
 	fastc_native_bridge bool
 	// ownership_mode marks an explicit `-ownership` user build, as opposed to a
@@ -133,6 +137,10 @@ pub mut:
 	orm_schema_file string
 	// max_generic_instances caps distinct generic specializations in one compilation.
 	max_generic_instances u64 = 4096
+	// target_spec_file is the target manifest named by `-target`, if any.
+	target_spec_file string
+	// dump_target prints the resolved target specification and exits (`-dump-target`).
+	dump_target bool
 pub:
 	build_date      string
 	build_time      string
@@ -424,9 +432,9 @@ pub fn option_may_consume_value(option string) bool {
 		'-macosx-version-min', '-os', '-printfn', '-cflags', '-ldflags', '-d', '-define',
 		'-message-limit', '-meta-limit', '-thread-stack-size', '-hot-fn', '-cc', '-c++', '-std',
 		'-c-extensions', '-cxx-std', '-checker-match-exhaustive-cutoff-limit', '-o', '-output',
-		'-b', '-backend', '-compile-backend', '--compile-backend', '-backend-source', '-path',
-		'-bare-builtin-dir', '-custom-prelude', '-raw-vsh-tmp-prefix', '-cmain', '-line-info',
-		'-memory-limit', '--memory-limit', '-orm-schema']
+		'-b', '-backend', '-es', '--es', '-compile-backend', '--compile-backend', '-backend-source', '-path',
+		'-bare-builtin-dir', '-target', '-platform', '-custom-prelude', '-raw-vsh-tmp-prefix', '-cmain',
+		'-line-info', '-memory-limit', '--memory-limit', '-orm-schema']
 }
 
 fn two_digits(value int) string {
@@ -1319,7 +1327,9 @@ pub fn get_v_files_from_dir(dir string, user_defines []string, target_os string)
 		host_arch()) or { host_target() })
 }
 
-// get_v_files_from_dir_for_target returns sources compatible with the complete target.
+// get_v_files_from_dir_for_target returns sources compatible with the complete
+// target and the default (C) backend. It keeps the original three-argument
+// signature so existing callers and tests are unaffected.
 pub fn get_v_files_from_dir_for_target(dir string, user_defines []string, target Target) []string {
 	return get_v_files_from_dir_for_backend_target(dir, user_defines, '', target)
 }
@@ -1339,7 +1349,8 @@ fn wasm_source_file_matches_backend(path string) bool {
 // get_v_files_from_dir_for_backend_target returns sources compatible with the
 // complete target and with the file family of `backend`. The empty `backend`
 // has no family of its own and keeps every candidate, which is the list the
-// callers that do not know the backend had before.
+// callers that do not know the backend had before. A `.js.v` source is only
+// compiled for the JS/TS backends and a `.ts.v` source only for the TS backend.
 pub fn get_v_files_from_dir_for_backend_target(dir string, user_defines []string, backend string,
 	target Target) []string {
 	if dir == '' || !os.is_dir(dir) {
@@ -1365,8 +1376,17 @@ pub fn get_v_files_from_dir_for_backend_target(dir string, user_defines []string
 	mut candidates := []VFileCandidate{cap: sorted_files.len}
 	mut has_os_specific := map[string]bool{}
 	for file in sorted_files {
-		if !file.ends_with('.v') || file.ends_with('.js.v')
-			|| file_name_has_marker(file, '_test.') {
+		if !file.ends_with('.v') || file_name_has_marker(file, '_test.') {
+			continue
+		}
+		// Backend-specific source files are only compiled for their own backend.
+		// `.c.v` stays available everywhere (the previous behaviour); only the
+		// JS/TS suffixes are gated so `-b js`/`-b ts` pick up their files and
+		// other backends never see them.
+		if file.ends_with('.js.v') && backend !in ['js', 'ts'] {
+			continue
+		}
+		if file.ends_with('.ts.v') && backend != 'ts' {
 			continue
 		}
 		// A file qualified with a backend suffix belongs to the backend that
@@ -1492,8 +1512,10 @@ pub fn is_test_file_for_backend(path string, backend string) bool {
 		return backend == 'c'
 	}
 	if file.ends_with('_test.js.v') {
-		// Disabled on every target until V3 has a JavaScript backend.
-		return false
+		return backend == 'js'
+	}
+	if file.ends_with('_test.ts.v') {
+		return backend == 'ts'
 	}
 	if !file.ends_with('.v') {
 		return false
@@ -1542,7 +1564,7 @@ pub fn is_test_file_for_platform(path string, backend string, target Target) boo
 	}
 	file := os.file_name(path)
 	mut probe := file
-	for marker in ['_test.c.v', '_test.js.v', '_test.v'] {
+	for marker in ['_test.c.v', '_test.js.v', '_test.ts.v', '_test.v'] {
 		if file.ends_with(marker) {
 			probe = file[..file.len - marker.len] + marker.all_after_first('_test')
 			break

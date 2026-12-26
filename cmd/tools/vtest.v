@@ -39,6 +39,13 @@ fn main() {
 		exit(2)
 	}
 	retry_timeouts := extract_flag_bool('-retry-timeouts', mut args_after, false)
+	seed_text := extract_flag_string_array('-seed', mut args_after, [''])[0]
+	if seed_text != '' {
+		testing.parse_test_seed(seed_text) or {
+			eprintln('`-seed` takes a u64, `random`, or 0; got `${seed_text}`')
+			exit(2)
+		}
+	}
 	os.setenv('VTEST_ONLY_FN', ctx.run_only.join(','), true)
 	if args_after == ['v'] {
 		eprintln('`v test v` has been deprecated.')
@@ -186,6 +193,10 @@ fn main() {
 			}
 		}
 	}
+	resolved_seed := os.getenv(testing.test_seed_env)
+	if ts.has_failures() && resolved_seed != '' {
+		eprintln(testing.test_seed_message(resolved_seed.u64()))
+	}
 	ts.write_failed_files_list(failed_list)
 	if ts.has_failures() {
 		exit(1)
@@ -273,6 +284,8 @@ fn show_usage() {
 	println('      (the default is ${testing.default_test_timeout_s} seconds; `0` means no limit; VTEST_TIMEOUT sets it too).')
 	println('   v test --changed[=base] folder/ : run only the tests affected by files changed since base (default HEAD).')
 	println('   v test --cache[=dir] folder/ : reuse passing verdicts keyed by the full dependency cone.')
+	println('   v test -seed 42 folder/ : run seeded/randomized tests with seed 42; `random` or 0 draws one')
+	println('      (VTEST_SEED sets it too; a failure prints the seed to repeat it).')
 	println('')
 }
 
@@ -349,8 +362,13 @@ fn (ctx &Context) should_test(path string, backend string) ShouldTestStatus {
 		return ctx.should_test_when_it_contains_matching_fns(path, backend)
 	}
 	if path.ends_with('_test.js.v') {
-		// Node availability does not imply that V3 can compile JavaScript tests.
-		return .skip
+		// JS tests compile under `-b js` and run with node; every other
+		// backend skips them.
+		return if backend == 'js' {
+			ctx.should_test_when_it_contains_matching_fns(path, backend)
+		} else {
+			ShouldTestStatus.skip
+		}
 	}
 	file_name := os.file_name(path)
 	if file_name.ends_with('.v') && file_name.count('.') == 2 {

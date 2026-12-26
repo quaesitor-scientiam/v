@@ -633,6 +633,9 @@ fn (tc &TypeChecker) expr_is_nested_value_tail(stmt_id flat.NodeId) bool {
 		parent := tc.checked_node(parent_id) or { return false }
 		match parent.kind {
 			.block, .match_branch {
+				if parent.kind == .block && parent.value == 'unsafe' {
+					passed_branch = true
+				}
 				if parent.children_count == 0
 					|| tc.a.child(parent, parent.children_count - 1) != current {
 					return false
@@ -9416,6 +9419,13 @@ fn (t &Type) is_meta_type() bool {
 fn (mut tc TypeChecker) check_ident(id flat.NodeId, node flat.Node) {
 	name := node.value_text()
 	if name.len == 0 {
+		return
+	}
+	if name in ['JS', 'TS'] && tc.is_js_backend {
+		// Interop namespace roots resolve without declarations on the JS/TS
+		// backends. Calls through them are checked loosely by
+		// check_js_call_on_non_js_backend; other uses keep a void type.
+		tc.register_synth_type(id, builtin_void_type)
 		return
 	}
 	if tc.ravenscar_modules.len > 0 && tc.ravenscar_modules[tc.cur_module]
