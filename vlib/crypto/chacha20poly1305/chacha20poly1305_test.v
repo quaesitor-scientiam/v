@@ -6,7 +6,6 @@ module chacha20poly1305
 
 import encoding.hex
 import os
-import rand
 import crypto.chacha20
 import crypto.poly1305
 

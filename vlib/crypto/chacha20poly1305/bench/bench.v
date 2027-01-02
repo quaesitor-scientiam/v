@@ -36,6 +36,7 @@ module main
 import rand
 import time
 import crypto.chacha20poly1305
+import x.crypto.chacha20poly1305 as psiv
 
 const benchmark_iterations = 1000
 
@@ -63,7 +64,7 @@ fn benchmark_aead_std_decrypt(data []u8, key []u8, nonce []u8, ad []u8, iteratio
 fn benchmark_aead_psiv_encrypt(msg []u8, key []u8, nonce []u8, ad []u8, iterations int) time.Duration {
 	start := time.now()
 	for _ in 0 .. iterations {
-		_ := chacha20poly1305.psiv_encrypt(msg, key, nonce, ad) or { panic(err) }
+		_ := psiv.psiv_encrypt(msg, key, nonce, ad) or { panic(err) }
 	}
 	return time.since(start)
 }
@@ -72,7 +73,7 @@ fn benchmark_aead_psiv_encrypt(msg []u8, key []u8, nonce []u8, ad []u8, iteratio
 fn benchmark_aead_psiv_decrypt(data []u8, key []u8, nonce []u8, ad []u8, iterations int) time.Duration {
 	start := time.now()
 	for _ in 0 .. iterations {
-		_ := chacha20poly1305.psiv_decrypt(data, key, nonce, ad) or { panic(err) }
+		_ := psiv.psiv_decrypt(data, key, nonce, ad) or { panic(err) }
 	}
 	return time.since(start)
 }
@@ -119,8 +120,8 @@ fn main() {
 		out0 := chacha20poly1305.encrypt(test_msg, key, nonce, ad)!
 		_ := chacha20poly1305.decrypt(out0, key, nonce, ad)!
 
-		out1 := chacha20poly1305.psiv_encrypt(test_msg, key, nonce, ad)!
-		_ := chacha20poly1305.psiv_decrypt(out1, key, nonce, ad)!
+		out1 := psiv.psiv_encrypt(test_msg, key, nonce, ad)!
+		_ := psiv.psiv_decrypt(out1, key, nonce, ad)!
 
 		// Benchmark Standard AEAD_CHACHA20_POLY1305 encryption
 		std_encrypt_time := benchmark_aead_std_encrypt(test_msg, key, nonce, ad,
